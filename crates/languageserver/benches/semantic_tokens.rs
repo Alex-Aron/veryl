@@ -14,7 +14,7 @@ fn build_large_testbench(target_lines: usize) -> String {
          \tenum State { Idle, Run, Done, }\r\n\
          \tstruct Packet { state: State, data: logic<32>, }\r\n\
          \tconst WIDTH: u32 = 32;\r\n\
-         \tfunction step(s: input State) -> State { return s; }\r\n\
+         \tfunction advance_state(s: input State) -> State { return s; }\r\n\
          }\r\n\
          pub module Leaf #(\r\n\
          \tparam WIDTH: u32 = 32,\r\n\
@@ -36,14 +36,13 @@ fn build_large_testbench(target_lines: usize) -> String {
          \t/* 🦀 */ var st: BenchTypes::State;\r\n",
     );
 
-    let mut idx = 0usize;
-    while source.lines().count() + 12 < target_lines {
+    let instances = target_lines.saturating_sub(source.lines().count() + 3) / 3;
+    for idx in 0..instances {
         source.push_str(&format!(
             "\tvar sig_{idx}: logic<WIDTH>;\r\n\
              \tinst u_{idx}: Leaf #(WIDTH, LANES: BenchTypes::WIDTH) (clk, i: in_d, en: enable, o: sig_{idx});\r\n\
-             \tlet next_{idx}: BenchTypes::State = BenchTypes::step(st);\r\n"
+             \tlet next_{idx}: BenchTypes::State = BenchTypes::advance_state(st);\r\n"
         ));
-        idx += 1;
     }
 
     source.push_str(
