@@ -1,4 +1,5 @@
 use crate::coordinates::{byte_range, parser_column, utf16_column};
+use crate::hover::{EvaluatedInfo, component_documentation, hover_at, symbol_at_finder};
 use crate::incremental::LsIncrementalMap;
 use crate::keyword::KEYWORDS;
 pub use crate::semantic_tokens::semantic_legend;
@@ -22,11 +23,8 @@ use veryl_analyzer::namespace::Namespace;
 use veryl_analyzer::reference_table::{self, ReferenceCandidate};
 use veryl_analyzer::symbol::SymbolKind as VerylSymbolKind;
 use veryl_analyzer::symbol::{Symbol, SymbolId, TbComponentKind, TypeKind};
-use veryl_analyzer::symbol_path::{SymbolPath, SymbolPathNamespace};
 use veryl_analyzer::symbol_table::{self, Import, PendingWatermark};
-use veryl_analyzer::{
-    Analyzer, AnalyzerError, Context, component_manifest_table, fragment_cache, scope,
-};
+use veryl_analyzer::{Analyzer, AnalyzerError, Context, component_manifest_table, fragment_cache};
 use veryl_formatter::Formatter;
 use veryl_metadata::{ComponentManifest, Metadata, MetadataError};
 use veryl_parser::resource_table::{self, PathId};
@@ -171,6 +169,7 @@ pub struct Server {
     semantic_tokens_refresh: bool,
     document_inputs: BTreeMap<PathId, DocumentInputs>,
     references: ReferenceIndex,
+    evaluated_info: HashMap<PathId, EvaluatedInfo>,
     incremental: LsIncrementalMap,
 }
 
@@ -222,6 +221,7 @@ impl Server {
             semantic_tokens_refresh: false,
             document_inputs: BTreeMap::new(),
             references: ReferenceIndex::default(),
+            evaluated_info: HashMap::new(),
             incremental: LsIncrementalMap::default(),
         }
     }
@@ -577,29 +577,10 @@ impl Server {
         finder.line = line as u32;
         finder.column = self.source_column(url, line, column) as u32;
         finder.veryl(&parser.veryl);
-        let token = finder.token?;
 
-        if let Some((scope, define_context)) = scope::token_scope(token.id) {
-            let path = if finder.token_group.is_empty() {
-                SymbolPath::new(&[token.text])
-            } else {
-                SymbolPath::from(finder.token_group.as_slice())
-            };
-            if let Ok(symbol) =
-                symbol_table::resolve(SymbolPathNamespace::from_scope(path, scope, define_context))
-            {
-                return Some(Rc::clone(&symbol.found));
-            }
-        }
-
-        // The reference analysis has the full generic syntax, which the token
-        // group's name-only path cannot always represent.
-        let path = resource_table::get_path_id(path.to_path_buf())?;
-        let references = self.file_references(path)?;
-        references
-            .iter()
-            .find(|(_, reference)| reference.id == token.id)
-            .and_then(|(id, _)| symbol_table::get_shared(*id))
+        let references =
+            resource_table::get_path_id(path.to_path_buf()).and_then(|id| self.file_references(id));
+        symbol_at_finder(&finder, references.as_deref())
     }
 
     fn goto_definition(&mut self, url: &Url, line: usize, column: usize) {
@@ -673,9 +654,21 @@ impl Server {
     }
 
     fn hover(&mut self, url: &Url, line: usize, column: usize) {
-        let hover = self.symbol_at(url, line, column).map(|symbol| Hover {
-            contents: HoverContents::Scalar(MarkedString::String(symbol.kind.to_string())),
-            range: None,
+        let hover = url.to_file_path().and_then(|path| {
+            let rope = self.document_map.get(path.as_ref())?;
+            let parser = self.parser_map.get(path.as_ref())?;
+            let source_col = parser_column(&rope, line - 1, column - 1);
+            let path_id = resource_table::get_path_id(path.to_path_buf());
+            let references = path_id.and_then(|id| self.file_references(id));
+            hover_at(
+                path_id,
+                &rope,
+                &parser,
+                line,
+                source_col,
+                references.as_deref(),
+                &self.evaluated_info,
+            )
         });
         self.snd.send_blocking(MsgFromServer::Hover(hover)).unwrap();
     }
@@ -1030,6 +1023,10 @@ impl Server {
                                 Some(&mut ir),
                             ));
                             errors.append(&mut Analyzer::analyze_post_pass2(&ir));
+                            if let Some(path_id) = path_id {
+                                self.evaluated_info
+                                    .insert(path_id, EvaluatedInfo::capture(path_id, &ir));
+                            }
                             let ret: Vec<_> = errors
                                 .drain(0..)
                                 .filter(|x| {
@@ -1108,6 +1105,7 @@ impl Server {
 
     fn drop_document(&mut self, path: PathId, project: Option<&str>) {
         self.references.by_file.remove(&path);
+        self.evaluated_info.remove(&path);
         if let Some(document) = self.document_inputs.remove(&path) {
             symbol_table::remove_imports(&document.imports);
         }
@@ -1476,100 +1474,6 @@ fn generic_arg_placeholders(manifest: &ComponentManifest) -> String {
             .join(", "),
         None => String::new(),
     }
-}
-
-fn component_documentation(symbol: &Symbol) -> Option<Documentation> {
-    let VerylSymbolKind::TbComponent(x) = &symbol.kind else {
-        return None;
-    };
-    let TbComponentKind::External(key) = x.kind else {
-        return None;
-    };
-    let manifest = component_manifest_table::get(key)?;
-    Some(Documentation::MarkupContent(MarkupContent {
-        kind: MarkupKind::Markdown,
-        value: manifest_markdown(&manifest),
-    }))
-}
-
-fn manifest_markdown(manifest: &ComponentManifest) -> String {
-    fn doc_suffix(doc: &Option<String>) -> String {
-        doc.as_ref().map(|x| format!(" — {x}")).unwrap_or_default()
-    }
-
-    let mut ret = String::new();
-    if let Some(doc) = &manifest.doc {
-        ret.push_str(doc);
-        ret.push('\n');
-    }
-    if let Some(kind) = &manifest.kind {
-        ret.push_str(&format!("{kind} component\n"));
-    } else {
-        ret.push_str("component kind is not declared; both `inst` and `var` forms may apply\n");
-    }
-    if !manifest.ports.is_empty() {
-        ret.push_str("\n**Ports**\n");
-        for port in &manifest.ports {
-            // A role names the Veryl type directly (always 1 bit); data-port
-            // widths are inferred from the connection.
-            let ty = match port.role.as_deref() {
-                Some(role) => role.to_string(),
-                None => port.dir.clone(),
-            };
-            ret.push_str(&format!(
-                "- `{}`: {}{}\n",
-                port.name,
-                ty,
-                doc_suffix(&port.doc)
-            ));
-        }
-    }
-    for group in &manifest.groups {
-        ret.push_str(&format!(
-            "\n**Interface `{}`** ({}.{})\n",
-            group.name, group.interface, group.modport
-        ));
-        for m in &group.members {
-            ret.push_str(&format!(
-                "- `{}`: {}{}\n",
-                m.member,
-                m.dir,
-                doc_suffix(&m.doc)
-            ));
-        }
-    }
-    if !manifest.params.is_empty() {
-        ret.push_str("\n**Params**\n");
-        for param in &manifest.params {
-            let optional = if param.optional { " (optional)" } else { "" };
-            ret.push_str(&format!(
-                "- `{}`: {}{}{}\n",
-                param.name,
-                param.ty,
-                optional,
-                doc_suffix(&param.doc)
-            ));
-        }
-    }
-    if !manifest.methods.is_empty() {
-        ret.push_str("\n**Methods**\n");
-        for method in &manifest.methods {
-            let args: Vec<_> = method
-                .args
-                .iter()
-                .map(|arg| format!("{}: {}", arg.name, arg.ty))
-                .collect();
-            let ret_ty = method.ret_suffix();
-            ret.push_str(&format!(
-                "- `{}({}){}`{}\n",
-                method.name,
-                args.join(", "),
-                ret_ty,
-                doc_suffix(&method.doc)
-            ));
-        }
-    }
-    ret
 }
 
 fn completion_member(url: &Url, line: usize, column: usize, text: &str) -> Vec<CompletionItem> {
@@ -2201,7 +2105,7 @@ no_such_option = true
 
     #[test]
     fn component_manifest_markdown() {
-        let markdown = manifest_markdown(&manifest());
+        let markdown = crate::hover::manifest_markdown(&manifest());
         assert!(markdown.starts_with("Golden model checker.\n"));
         assert!(markdown.contains("clocked component"));
         assert!(markdown.contains("- `clk`: clock — Sampling clock."));
@@ -2216,7 +2120,7 @@ no_such_option = true
         manifest.kind = None;
         manifest.ports[0].role = None;
         manifest.params[0].optional = true;
-        let markdown = manifest_markdown(&manifest);
+        let markdown = crate::hover::manifest_markdown(&manifest);
         assert!(markdown.contains("component kind is not declared"));
         assert!(markdown.contains("- `clk`: input — Sampling clock."));
         assert!(markdown.contains("- `XLEN`: u64 (optional)\n"));

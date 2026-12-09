@@ -1013,3 +1013,395 @@ async fn progress() {
     }
     assert_eq!(percentage, 100);
 }
+
+fn find_utf16_position(source: &str, needle: &str, occurrence: usize) -> Position {
+    let mut search_from = 0;
+    let mut offset = None;
+    for _ in 0..=occurrence {
+        let rel = source[search_from..].find(needle).unwrap();
+        let pos = search_from + rel;
+        offset = Some(pos);
+        search_from = pos + needle.len();
+    }
+    let offset = offset.unwrap();
+    let line = source[..offset].bytes().filter(|&b| b == b'\n').count() as u32;
+    let line_start = source[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let character = source[line_start..offset]
+        .chars()
+        .map(char::len_utf16)
+        .sum::<usize>() as u32;
+    Position { line, character }
+}
+
+async fn request_hover(
+    server: &mut TestServer,
+    uri: &Url,
+    id: i64,
+    source: &str,
+    needle: &str,
+    occurrence: usize,
+) -> Option<Hover> {
+    let pos = find_utf16_position(source, needle, occurrence);
+    let params = HoverParams {
+        text_document_position_params: TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: pos,
+        },
+        work_done_progress_params: Default::default(),
+    };
+    server
+        .send_request(
+            Request::build("textDocument/hover")
+                .params(json!(params))
+                .id(id)
+                .finish(),
+        )
+        .await;
+    let response = server.recv_response_skipping().await;
+    serde_json::from_value(response["result"].clone()).unwrap()
+}
+
+fn hover_markdown(hover: &Hover) -> &str {
+    match &hover.contents {
+        HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value,
+        }) => value,
+        other => panic!("expected markdown hover, got {other:?}"),
+    }
+}
+
+async fn request_definition(
+    server: &mut TestServer,
+    uri: &Url,
+    id: i64,
+    source: &str,
+    needle: &str,
+    occurrence: usize,
+) -> Option<Location> {
+    let pos = find_utf16_position(source, needle, occurrence);
+    let params = GotoDefinitionParams {
+        text_document_position_params: TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: pos,
+        },
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    };
+    server
+        .send_request(
+            Request::build("textDocument/definition")
+                .params(json!(params))
+                .id(id)
+                .finish(),
+        )
+        .await;
+    let response = server.recv_response_skipping().await;
+    serde_json::from_value(response["result"].clone()).unwrap()
+}
+
+#[tokio::test]
+#[ntest::timeout(60000)]
+async fn hover_renders_markdown_evaluated_info_and_contextual_targets() {
+    let project = tempfile::tempdir().unwrap();
+    let root = editor_project_root(&project);
+    std::fs::write(
+        root.join("Veryl.toml"),
+        "[project]\nname = \"hover_test\"\nversion = \"0.1.0\"\n[build]\nexclude_std = true\nincremental = false\n",
+    )
+    .unwrap();
+
+    let source = r#"pub package Types {
+    /// Machine word alias.
+    type Word = logic<32>;
+    enum State: logic<2> {
+        Idle,
+        Run = 2,
+        Done,
+    }
+    /// Packet header and state.
+    struct Packet {
+        state: State,
+        payload: Word,
+    }
+    const MASK: logic<8> = 8'hff;
+}
+interface Bus {
+    var valid: logic;
+    var data: Types::Word;
+    modport master {
+        valid: output,
+        data: output,
+    }
+}
+module Child #(
+    param WIDTH: u32 = 16,
+    param LANES: u32 = 4,
+) (
+    /// Child clock input.
+    clk: input clock,
+    /// Child enable input.
+    enable: input logic,
+    valid: output logic,
+) {
+    assign valid = enable;
+}
+module Top #(
+    param WIDTH: u32 = 32,
+) (
+    /// Top system clock.
+    clk: input clock,
+    bus: modport Bus::master,
+) {
+    let enabled: logic = 1;
+    let inferred = Types::MASK;
+    var arr: Types::Word [4];
+    var v: logic;
+    /* 🦀 */ inst u_child: Child #(WIDTH, LANES: WIDTH) (clk, enable: enabled, valid: v);
+    let _s: Types::State = Types::State::Run;
+    let _p: Types::Packet = Types::Packet'{ state: Types::State::Idle, payload: 0 };
+    let _f: Types::State = _p.state;
+    assign arr = '{default: 0};
+    assign bus.valid = v;
+    assign bus.data = arr[0];
+}
+"#;
+
+    let file = root.join("hover.veryl");
+    std::fs::write(&file, source).unwrap();
+    let uri = Url::from_file_path(&file).unwrap();
+
+    let mut server = TestServer::new(Backend::new);
+    server.send_request(build_initialize(1)).await;
+    let res = server.recv_response().await;
+    assert!(res.is_ok());
+    server.send_request(build_initialized()).await;
+    server
+        .send_request(build_did_open_at(uri.clone(), source))
+        .await;
+
+    loop {
+        let note = server.recv_notification().await;
+        if note.method() == "textDocument/publishDiagnostics" {
+            let diags = note.params().unwrap()["diagnostics"].as_array().unwrap();
+            assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+            break;
+        }
+    }
+
+    let mut next_id = 10;
+    let mut id = || {
+        next_id += 1;
+        next_id
+    };
+
+    // Path prefix truncation: Types::State::Run -> Types, State, Run.
+    let h_pkg = request_hover(&mut server, &uri, id(), source, "Types::State::Run", 0)
+        .await
+        .unwrap();
+    assert!(
+        hover_markdown(&h_pkg).contains("package Types"),
+        "{}",
+        hover_markdown(&h_pkg)
+    );
+
+    let h_enum = request_hover(&mut server, &uri, id(), source, "State::Run", 0)
+        .await
+        .unwrap();
+    let md_enum = hover_markdown(&h_enum);
+    assert!(md_enum.contains("enum State: logic<2>"), "{md_enum}");
+    assert!(md_enum.contains("Width: 2 bits"), "{md_enum}");
+
+    let h_member = request_hover(&mut server, &uri, id(), source, "Run;", 0)
+        .await
+        .unwrap();
+    let md_member = hover_markdown(&h_member);
+    assert!(md_member.contains("Run = 2"), "{md_member}");
+    assert!(md_member.contains("Value: `2`"), "{md_member}");
+    assert!(
+        md_member.contains("in `hover_test::Types::State`"),
+        "{md_member}"
+    );
+
+    // Constant value (dec + hex) and typedef target.
+    let h_const = request_hover(&mut server, &uri, id(), source, "Types::MASK;", 0).await;
+    assert!(h_const.is_some());
+    let h_mask = request_hover(&mut server, &uri, id(), source, "MASK;", 0)
+        .await
+        .unwrap();
+    let md_mask = hover_markdown(&h_mask);
+    assert!(
+        md_mask.contains("const MASK: logic<8> = 8'hff"),
+        "{md_mask}"
+    );
+    assert!(md_mask.contains("Width: 8 bits"), "{md_mask}");
+    assert!(md_mask.contains("Value: `255 (0xff)`"), "{md_mask}");
+
+    // Typedef Word.
+    let h_word = request_hover(&mut server, &uri, id(), source, "Word [4];", 0)
+        .await
+        .unwrap();
+    let md_word = hover_markdown(&h_word);
+    assert!(md_word.contains("type Word = logic<32>"), "{md_word}");
+    assert!(md_word.contains("Machine word alias."), "{md_word}");
+
+    // Inferred `let` type from IR / resolved_type_table.
+    let h_inferred = request_hover(&mut server, &uri, id(), source, "inferred =", 0)
+        .await
+        .unwrap();
+    let md_inferred = hover_markdown(&h_inferred);
+    assert!(
+        md_inferred.contains("let inferred: logic<8>"),
+        "{md_inferred}"
+    );
+    assert!(md_inferred.contains("Width: 8 bits"), "{md_inferred}");
+
+    // Array variable with typedef element type.
+    let h_arr = request_hover(&mut server, &uri, id(), source, "arr: Types::Word", 0)
+        .await
+        .unwrap();
+    let md_arr = hover_markdown(&h_arr);
+    assert!(md_arr.contains("var arr: Types::Word [4]"), "{md_arr}");
+    assert!(
+        md_arr.contains("Width: 32 bits per element (128 bits total)"),
+        "{md_arr}"
+    );
+
+    // Struct constructor field and dotted member access both resolve Packet::state.
+    let h_ctor_state = request_hover(&mut server, &uri, id(), source, "state: Types::State", 0)
+        .await
+        .unwrap();
+    let md_ctor_state = hover_markdown(&h_ctor_state);
+    assert!(md_ctor_state.contains("state: State"), "{md_ctor_state}");
+    assert!(
+        md_ctor_state.contains("in `hover_test::Types::Packet`"),
+        "{md_ctor_state}"
+    );
+
+    let h_dot_state = request_hover(&mut server, &uri, id(), source, "state;", 0)
+        .await
+        .unwrap();
+    assert!(hover_markdown(&h_dot_state).contains("state: State"));
+
+    let def_ctor_state =
+        request_definition(&mut server, &uri, id(), source, "state: Types::State", 0)
+            .await
+            .unwrap();
+    assert_eq!(
+        def_ctor_state.range.start,
+        find_utf16_position(source, "state: State,", 0)
+    );
+
+    // Shorthand parameter connection: dual-sided hover.
+    let h_sh_param = request_hover(&mut server, &uri, id(), source, "WIDTH, LANES", 0)
+        .await
+        .unwrap();
+    let md_sh_param = hover_markdown(&h_sh_param);
+    assert!(
+        md_sh_param.contains("**Connected Parameter**"),
+        "{md_sh_param}"
+    );
+    assert!(
+        md_sh_param.contains("param WIDTH: u32 = 16"),
+        "{md_sh_param}"
+    );
+    assert!(
+        md_sh_param.contains("in `hover_test::Child`"),
+        "{md_sh_param}"
+    );
+    assert!(md_sh_param.contains("**Local Argument**"), "{md_sh_param}");
+    assert!(
+        md_sh_param.contains("param WIDTH: u32 = 32"),
+        "{md_sh_param}"
+    );
+    assert!(
+        md_sh_param.contains("in `hover_test::Top`"),
+        "{md_sh_param}"
+    );
+
+    // Explicit parameter label: callee-only hover and goto-definition.
+    let h_ex_param = request_hover(&mut server, &uri, id(), source, "LANES: WIDTH", 0)
+        .await
+        .unwrap();
+    let md_ex_param = hover_markdown(&h_ex_param);
+    assert!(
+        md_ex_param.contains("param LANES: u32 = 4"),
+        "{md_ex_param}"
+    );
+    assert!(
+        md_ex_param.contains("in `hover_test::Child`"),
+        "{md_ex_param}"
+    );
+    assert!(!md_ex_param.contains("Local Argument"), "{md_ex_param}");
+
+    let def_ex_param = request_definition(&mut server, &uri, id(), source, "LANES: WIDTH", 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        def_ex_param.range.start,
+        find_utf16_position(source, "LANES: u32", 0)
+    );
+
+    // Shorthand port connection after astral emoji: dual-sided hover + accurate UTF-16 range.
+    let h_sh_port = request_hover(&mut server, &uri, id(), source, "clk, enable:", 0)
+        .await
+        .unwrap();
+    let md_sh_port = hover_markdown(&h_sh_port);
+    assert!(md_sh_port.contains("**Connected Port**"), "{md_sh_port}");
+    assert!(md_sh_port.contains("Child clock input."), "{md_sh_port}");
+    assert!(md_sh_port.contains("**Local Argument**"), "{md_sh_port}");
+    assert!(md_sh_port.contains("Top system clock."), "{md_sh_port}");
+    let expected_clk_pos = find_utf16_position(source, "clk, enable:", 0);
+    let range = h_sh_port.range.unwrap();
+    assert_eq!(range.start, expected_clk_pos);
+    assert_eq!(range.end.character, expected_clk_pos.character + 3);
+
+    // Explicit port label and explicit argument resolve to different sides.
+    let h_ex_port_label = request_hover(&mut server, &uri, id(), source, "enable: enabled", 0)
+        .await
+        .unwrap();
+    let md_ex_port_label = hover_markdown(&h_ex_port_label);
+    assert!(
+        md_ex_port_label.contains("enable: input logic"),
+        "{md_ex_port_label}"
+    );
+    assert!(
+        md_ex_port_label.contains("Child enable input."),
+        "{md_ex_port_label}"
+    );
+    assert!(
+        !md_ex_port_label.contains("Local Argument"),
+        "{md_ex_port_label}"
+    );
+
+    let h_ex_port_arg = request_hover(&mut server, &uri, id(), source, "enabled, valid:", 0)
+        .await
+        .unwrap();
+    let md_ex_port_arg = hover_markdown(&h_ex_port_arg);
+    assert!(
+        md_ex_port_arg.contains("let enabled: logic"),
+        "{md_ex_port_arg}"
+    );
+    assert!(
+        !md_ex_port_arg.contains("Child enable input."),
+        "{md_ex_port_arg}"
+    );
+
+    // Modport member hover includes direction and underlying type.
+    let h_modport_member = request_hover(&mut server, &uri, id(), source, "valid = v;", 0)
+        .await
+        .unwrap();
+    let md_modport_member = hover_markdown(&h_modport_member);
+    assert!(
+        md_modport_member.contains("valid: output"),
+        "{md_modport_member}"
+    );
+    assert!(
+        md_modport_member.contains("Type: `logic`"),
+        "{md_modport_member}"
+    );
+
+    // Keyword returns no hover cleanly.
+    let h_kw = request_hover(&mut server, &uri, id(), source, "pub package Types", 0).await;
+    assert!(h_kw.is_none(), "expected None for keyword, got {h_kw:?}");
+}

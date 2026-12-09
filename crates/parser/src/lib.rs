@@ -15,7 +15,7 @@ pub mod veryl_grammar_trait;
 pub mod veryl_parser;
 pub mod veryl_token;
 pub mod veryl_walker;
-pub use finder::Finder;
+pub use finder::{Finder, InstConnection, InstConnectionKind, StructMemberTarget};
 pub use parol_runtime::ParolError;
 pub use parser::Parser;
 pub use parser_error::ParserError;
