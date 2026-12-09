@@ -123,30 +123,92 @@ suite('Veryl TextMate grammar', () => {
         assert.deepEqual(scopedTokens(text, 'storage.modifier').map(([word]) => word), ['input']);
     });
 
-    test('scopes parameter and constant declarations while typing', () => {
+    test('scopes value and type declarations separately', () => {
         const text = [
-            'module Top #(param WIDTH: u32 = 8) {',
+            'module Top #(param WIDTH: u32 = 8, param Word: type = u32) {',
             '    const /* comment */',
             '        r#const = WIDTH;',
+            '    gen Value: u32 = WIDTH;',
+            '    gen Data /* kind */: type = logic<WIDTH>;',
+            '    union Payload { word: Word, }',
+            '    type Counter = u32;',
             '    // param Hidden: u32',
             '}',
+            'interface Bus { modport Monitor { ready: input } }',
         ].join('\n');
         assert.deepEqual(scopedTokens(text, 'constant.other'), [
             ['WIDTH', 'constant.other.veryl'],
             ['r#const', 'constant.other.veryl'],
+            ['Value', 'constant.other.veryl'],
+        ]);
+        assert.deepEqual(scopedTokens(text, 'entity.name.type'), [
+            ['Top', 'entity.name.type.module.veryl'],
+            ['Word', 'entity.name.type.veryl'],
+            ['Data', 'entity.name.type.veryl'],
+            ['Payload', 'entity.name.type.union.veryl'],
+            ['Counter', 'entity.name.type.veryl'],
+            ['Bus', 'entity.name.type.interface.veryl'],
+            ['Monitor', 'entity.name.type.interface.modport.veryl'],
         ]);
     });
 
     test('scopes instantiated components without matching generic bounds', () => {
         const text = [
             'inst model_loader: bnn_model_loader #(BUS_WIDTH: WIDTH);',
-            "inst bus: 'domain Package::r#interface::<WIDTH>[2];",
-            'module Top::<T: inst Package::Proto> {}',
+            'inst /* instance */',
+            "    bus /* colon */ : 'domain",
+            '        Package /* namespace */ ::r#interface::<WIDTH>[2];',
+            'bind Target::<8> /* arrow */',
+            '    <- child:',
+            '        Pkg::<Inner::<8>>::BoundChild;',
+            'inst another: Pkg::<',
+            '    Inner::<8>,',
+            '>::SplitChild;',
+            'module Top::<T:',
+            '    inst Package::Proto> {}',
+            'inst incomplete:',
+            'module Next {}',
         ].join('\n');
         assert.deepEqual(scopedTokens(text, 'entity.name.type.module'), [
             ['bnn_model_loader', 'entity.name.type.module.veryl'],
-            ['Package::r#interface', 'entity.name.type.module.veryl'],
+            ['r#interface', 'entity.name.type.module.veryl'],
+            ['BoundChild', 'entity.name.type.module.veryl'],
+            ['SplitChild', 'entity.name.type.module.veryl'],
             ['Top', 'entity.name.type.module.veryl'],
+            ['Next', 'entity.name.type.module.veryl'],
+        ]);
+        assert.deepEqual(scopedTokens(text, 'constant.language.clock-domain'), [
+            ['domain', 'constant.language.clock-domain.veryl'],
+        ]);
+        assert.deepEqual(scopedTokens(text, 'punctuation.separator.namespace').map(([word]) => word),
+            ['::', '::', '::', '::', '::', '::', '::', '::', '::', '::', '::']);
+    });
+
+    test('isolates embedded HDL and scopes Veryl interpolations and attributes', () => {
+        const text = [
+            '#[ifdef(Enabled)] #[doc("example")]',
+            'embed (inline) sv',
+            '{{{',
+            '  module Hidden {};',
+            '  assign bus = {{{1, 2}}, 3};',
+            '  assign width = \\{Options::WIDTH\\};',
+            '}}}',
+            'module After { const WIDTH = 8; }',
+        ].join('\n');
+        assert.deepEqual(scopedTokens(text, 'entity.name.type.module'), [
+            ['After', 'entity.name.type.module.veryl'],
+        ]);
+        assert.deepEqual(scopedTokens(text, 'entity.other.attribute-name').map(([word]) => word), [
+            'ifdef', 'doc',
+        ]);
+        assert.deepEqual(scopedTokens(text, 'punctuation.separator.namespace').map(([word]) => word), [
+            '::',
+        ]);
+        assert.deepEqual(scopedTokens(text, 'constant.numeric').map(([word]) => word), [
+            '8',
+        ]);
+        assert.deepEqual(scopedTokens(text, 'constant.other.veryl'), [
+            ['WIDTH', 'constant.other.veryl'],
         ]);
     });
 
@@ -154,10 +216,10 @@ suite('Veryl TextMate grammar', () => {
         const text = 'assign a = $clog2(WIDTH); inst w: $std::fifo; var t: $sv::Word;';
         assert.deepEqual(
             scopedTokens(text, 'variable.other.identifier').map(([word]) => word),
-            ['a', '$clog2', 'WIDTH', 'w', 't', '$sv', 'Word'],
+            ['a', '$clog2', 'WIDTH', 'w', '$std', 't', '$sv', 'Word'],
         );
         assert.deepEqual(scopedTokens(text, 'entity.name.type.module'), [
-            ['$std::fifo', 'entity.name.type.module.veryl'],
+            ['fifo', 'entity.name.type.module.veryl'],
         ]);
     });
 });

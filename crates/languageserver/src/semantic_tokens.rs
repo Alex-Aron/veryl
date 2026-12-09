@@ -6,12 +6,16 @@ use std::collections::HashMap;
 use tower_lsp_server::ls_types::{
     Position, SemanticToken, SemanticTokenModifier, SemanticTokenType,
 };
-use veryl_analyzer::symbol::SymbolId;
 use veryl_analyzer::symbol::SymbolKind as VerylSymbolKind;
+use veryl_analyzer::symbol::{GenericBoundKind, SymbolId, TypeKind};
 use veryl_analyzer::symbol_table;
 use veryl_parser::resource_table::PathId;
 use veryl_parser::veryl_grammar_trait::{
-    ComponentInstantiation, InstParameterItem, InstPortItem, Veryl,
+    AlwaysCombDeclaration, AlwaysFfDeclaration, AssignDeclaration, ComponentInstantiation,
+    ConstDeclaration, EnumDeclaration, FunctionDeclaration, GenDeclaration, ImportDeclaration,
+    InstParameterItem, InstPortItem, LetDeclaration, ModportDeclaration, PackageDeclaration,
+    PortDeclaration, StatementBlock, StructUnionDeclaration, TypeDefDeclaration, VarDeclaration,
+    Veryl, WithGenericParameter, WithParameter,
 };
 use veryl_parser::veryl_token::{Token, TokenSource};
 use veryl_parser::veryl_walker::VerylWalker;
@@ -21,19 +25,45 @@ pub(crate) fn is_keyword_token(token: Token) -> bool {
     KEYWORDS.contains(&token_text.as_str())
 }
 
-pub fn semantic_kind(kind: &VerylSymbolKind) -> Option<(semantic_legend::TokenType, u32)> {
-    use semantic_legend::{READONLY, TokenType};
+fn semantic_kind(kind: &VerylSymbolKind) -> Option<(semantic_legend::TokenType, u32)> {
+    use semantic_legend::{DEFAULT_LIBRARY, READONLY, TokenType};
 
     Some(match kind {
-        VerylSymbolKind::Port(_) => (TokenType::Property, 0),
-        VerylSymbolKind::Function(_) => (TokenType::Function, 0),
+        VerylSymbolKind::Package(_) | VerylSymbolKind::AliasPackage(_) => (TokenType::Namespace, 0),
+        VerylSymbolKind::Interface(_)
+        | VerylSymbolKind::AliasInterface(_)
+        | VerylSymbolKind::Modport(_) => (TokenType::Interface, 0),
+        VerylSymbolKind::GenericParameter(_) => (TokenType::TypeParameter, 0),
+        VerylSymbolKind::Port(_)
+        | VerylSymbolKind::StructMember(_)
+        | VerylSymbolKind::UnionMember(_)
+        | VerylSymbolKind::ModportVariableMember(_) => (TokenType::Property, 0),
+        VerylSymbolKind::Function(_) | VerylSymbolKind::ModportFunctionMember(_) => {
+            (TokenType::Function, 0)
+        }
+        VerylSymbolKind::SystemFunction(_) => (TokenType::Function, DEFAULT_LIBRARY),
         VerylSymbolKind::Struct(_) => (TokenType::Struct, 0),
-        VerylSymbolKind::Union(_) | VerylSymbolKind::TypeDef(_) => (TokenType::Type, 0),
+        VerylSymbolKind::Union(_)
+        | VerylSymbolKind::TypeDef(_)
+        | VerylSymbolKind::Module(_)
+        | VerylSymbolKind::AliasModule(_)
+        | VerylSymbolKind::TbComponent(_)
+        | VerylSymbolKind::SystemVerilog => (TokenType::Type, 0),
         VerylSymbolKind::Enum(_) => (TokenType::Enum, 0),
         VerylSymbolKind::EnumMember(_) => (TokenType::EnumMember, 0),
-        VerylSymbolKind::GenericConst(_) | VerylSymbolKind::Parameter(_) => {
+        VerylSymbolKind::Variable(_) | VerylSymbolKind::Genvar => (TokenType::Variable, 0),
+        VerylSymbolKind::Parameter(parameter)
+            if matches!(parameter.r#type.kind, TypeKind::Type) =>
+        {
+            (TokenType::Type, 0)
+        }
+        VerylSymbolKind::GenericConst(constant)
+            if matches!(constant.bound, GenericBoundKind::Proto(_)) =>
+        {
             (TokenType::Variable, READONLY)
         }
+        VerylSymbolKind::GenericConst(_) => (TokenType::Type, 0),
+        VerylSymbolKind::Parameter(_) => (TokenType::Variable, READONLY),
         _ => return None,
     })
 }
@@ -58,20 +88,44 @@ impl VerylWalker for InstantiationTokens<'_> {
     }
 
     fn inst_parameter_item(&mut self, arg: &InstParameterItem) {
-        self.0.push((
-            arg.identifier.identifier_token.token,
-            semantic_legend::TokenType::Parameter,
-            0,
-        ));
+        if arg.inst_parameter_item_opt.is_some() {
+            self.0.push((
+                arg.identifier.identifier_token.token,
+                semantic_legend::TokenType::Parameter,
+                0,
+            ));
+        }
     }
 
     fn inst_port_item(&mut self, arg: &InstPortItem) {
-        self.0.push((
-            arg.identifier.identifier_token.token,
-            semantic_legend::TokenType::Parameter,
-            0,
-        ));
+        if arg.inst_port_item_opt.is_some() {
+            self.0.push((
+                arg.identifier.identifier_token.token,
+                semantic_legend::TokenType::Parameter,
+                0,
+            ));
+        }
     }
+
+    // Only descriptions, generate items, and unsafe blocks can contain instantiations.
+    fn statement_block(&mut self, _: &StatementBlock) {}
+    fn function_declaration(&mut self, _: &FunctionDeclaration) {}
+    fn package_declaration(&mut self, _: &PackageDeclaration) {}
+    fn struct_union_declaration(&mut self, _: &StructUnionDeclaration) {}
+    fn enum_declaration(&mut self, _: &EnumDeclaration) {}
+    fn always_ff_declaration(&mut self, _: &AlwaysFfDeclaration) {}
+    fn always_comb_declaration(&mut self, _: &AlwaysCombDeclaration) {}
+    fn assign_declaration(&mut self, _: &AssignDeclaration) {}
+    fn let_declaration(&mut self, _: &LetDeclaration) {}
+    fn var_declaration(&mut self, _: &VarDeclaration) {}
+    fn const_declaration(&mut self, _: &ConstDeclaration) {}
+    fn gen_declaration(&mut self, _: &GenDeclaration) {}
+    fn type_def_declaration(&mut self, _: &TypeDefDeclaration) {}
+    fn modport_declaration(&mut self, _: &ModportDeclaration) {}
+    fn import_declaration(&mut self, _: &ImportDeclaration) {}
+    fn with_parameter(&mut self, _: &WithParameter) {}
+    fn with_generic_parameter(&mut self, _: &WithGenericParameter) {}
+    fn port_declaration(&mut self, _: &PortDeclaration) {}
 }
 
 type RawToken = (Token, semantic_legend::TokenType, u32);
@@ -92,7 +146,16 @@ fn collect_raw_tokens(
         let Some((kind, modifiers)) = semantic_kind(&symbol.kind) else {
             return;
         };
-        if in_document(symbol.token) {
+        // Module declaration names retain their TextMate scope.
+        if in_document(symbol.token)
+            && !matches!(
+                symbol.kind,
+                VerylSymbolKind::Module(_)
+                    | VerylSymbolKind::AliasModule(_)
+                    | VerylSymbolKind::TbComponent(_)
+                    | VerylSymbolKind::SystemVerilog
+            )
+        {
             tokens.push((symbol.token, kind, modifiers | DECLARATION));
         }
         if refreshed_references.is_none() {
@@ -122,8 +185,8 @@ fn collect_raw_tokens(
             token.pos,
             Reverse(token.length),
             modifiers & DECLARATION == 0,
-            // A shorthand connection is also a reference to a local symbol.
-            *kind != TokenType::Parameter,
+            // Prefer a resolved interface over the syntactic Type fallback.
+            *kind == TokenType::Type,
             *kind,
         )
     });
@@ -340,10 +403,14 @@ pub mod semantic_legend {
         EnumMember,
         Variable,
         Parameter,
+        Namespace,
+        Interface,
+        TypeParameter,
     }
 
     pub const DECLARATION: u32 = 1 << 0;
     pub const READONLY: u32 = 1 << 1;
+    pub const DEFAULT_LIBRARY: u32 = 1 << 2;
 
     pub fn get_token_types() -> Vec<SemanticTokenType> {
         vec![
@@ -355,6 +422,9 @@ pub mod semantic_legend {
             SemanticTokenType::ENUM_MEMBER,
             SemanticTokenType::VARIABLE,
             SemanticTokenType::PARAMETER,
+            SemanticTokenType::NAMESPACE,
+            SemanticTokenType::INTERFACE,
+            SemanticTokenType::TYPE_PARAMETER,
         ]
     }
 
@@ -362,6 +432,7 @@ pub mod semantic_legend {
         vec![
             SemanticTokenModifier::DECLARATION,
             SemanticTokenModifier::READONLY,
+            SemanticTokenModifier::DEFAULT_LIBRARY,
         ]
     }
 }
@@ -376,6 +447,103 @@ mod tests {
     use veryl_parser::Parser;
     use veryl_parser::resource_table;
     use veryl_parser::text_table::{self, TextInfo};
+
+    #[test]
+    fn semantic_tokens_distinguish_types_values_and_instantiation_labels() {
+        use semantic_legend::{DECLARATION, DEFAULT_LIBRARY, READONLY, TokenType};
+
+        let text = "package Library {
+    union Payload { word: u32, }
+    struct Frame { payload: Payload, }
+}
+interface Bus {
+    var ready: logic;
+    modport Reader { ready: input, }
+}
+module Child #(param WIDTH: u32 = 4) (clk: input clock, enable: input logic) {}
+module Top::<T: type> #(param WIDTH: u32 = 4, param Word: type = logic) (clk: input clock) {
+    gen COUNT: u32 = WIDTH;
+    gen Bits: type = logic<COUNT>;
+    const LIMIT: u32 = COUNT;
+    let enabled: logic = 1;
+    var frame: Library::Frame;
+    let counter = $clog2(LIMIT);
+    inst bus: Bus;
+    for index in 0..1 : children {
+        inst child: Child #(WIDTH) (clk, enable: enabled);
+    }
+}
+bind Top::<u32> <- probe_inst: Child #(WIDTH: 8) (clk, enable: enabled);
+";
+        let metadata = Metadata::create_default("token_kinds_test").unwrap();
+        let path = PathBuf::from("token_kinds.veryl");
+        let parser = Parser::parse(text, &path).unwrap();
+        let analyzer = Analyzer::new(&metadata);
+        let mut errors = analyzer.analyze_pass1("token_kinds_test", &parser.veryl);
+        errors.extend(Analyzer::analyze_post_pass1());
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let path_id = resource_table::get_path_id(path).unwrap();
+        let tokens = collect_semantic_tokens(path_id, None, Some(&parser.veryl));
+        let lines: Vec<_> = text.lines().collect();
+        let mut line = 0;
+        let mut column = 0;
+        let mut actual = Vec::new();
+        for token in tokens {
+            line += token.delta_line as usize;
+            column = if token.delta_line == 0 {
+                column + token.delta_start as usize
+            } else {
+                token.delta_start as usize
+            };
+            actual.push((
+                line + 1,
+                &lines[line][column..column + token.length as usize],
+                token.token_type,
+                token.token_modifiers_bitset,
+            ));
+        }
+
+        for (line, name, kind, modifiers) in [
+            (1, "Library", TokenType::Namespace, DECLARATION),
+            (2, "word", TokenType::Property, DECLARATION),
+            (3, "payload", TokenType::Property, DECLARATION),
+            (5, "Bus", TokenType::Interface, DECLARATION),
+            (6, "ready", TokenType::Variable, DECLARATION),
+            (7, "Reader", TokenType::Interface, DECLARATION),
+            (7, "ready", TokenType::Property, DECLARATION),
+            (10, "T", TokenType::TypeParameter, DECLARATION),
+            (10, "WIDTH", TokenType::Variable, DECLARATION | READONLY),
+            (10, "Word", TokenType::Type, DECLARATION),
+            (11, "COUNT", TokenType::Variable, DECLARATION | READONLY),
+            (12, "Bits", TokenType::Type, DECLARATION),
+            (13, "LIMIT", TokenType::Variable, DECLARATION | READONLY),
+            (14, "enabled", TokenType::Variable, DECLARATION),
+            (15, "frame", TokenType::Variable, DECLARATION),
+            (15, "Library", TokenType::Namespace, 0),
+            (16, "$clog2", TokenType::Function, DEFAULT_LIBRARY),
+            (17, "Bus", TokenType::Interface, 0),
+            (18, "index", TokenType::Variable, DECLARATION),
+            (19, "Child", TokenType::Type, 0),
+            (19, "WIDTH", TokenType::Variable, READONLY),
+            (19, "clk", TokenType::Property, 0),
+            (19, "enable", TokenType::Parameter, 0),
+            (19, "enabled", TokenType::Variable, 0),
+            (22, "Child", TokenType::Type, 0),
+            (22, "WIDTH", TokenType::Parameter, 0),
+            (22, "enable", TokenType::Parameter, 0),
+        ] {
+            assert!(
+                actual.contains(&(line, name, kind as u32, modifiers)),
+                "missing {name} as {kind:?} on line {line}: {actual:?}"
+            );
+        }
+        assert!(
+            !actual
+                .iter()
+                .any(|&(_, name, _, modifiers)| { name == "Top" && modifiers & DECLARATION != 0 })
+        );
+    }
 
     #[test]
     fn source_cursor_matches_byte_position_across_unicode_and_line_breaks() {

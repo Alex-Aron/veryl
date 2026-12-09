@@ -127,6 +127,10 @@
       {
         "language": "veryl",
         "scopes": {
+          "parameter": ["variable.parameter.veryl"],
+          "interface": ["entity.name.type.interface.veryl"],
+          "namespace": ["entity.name.type.namespace.veryl"],
+          "typeParameter": ["entity.name.type.parameter.veryl"],
           "variable.readonly": [
             "constant.other.veryl",
             "variable.other.constant.veryl"

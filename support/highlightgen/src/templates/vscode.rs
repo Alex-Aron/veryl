@@ -2,7 +2,12 @@ use crate::templates::Template;
 use handlebars::Handlebars;
 use std::path::PathBuf;
 
-const TMPL: &str = r###"{{#*inline "declaration"}}
+const TMPL: &str = r###"{{#*inline "identifier"}}(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*{{/inline~}}
+{{#*inline "scopedName"}}(?:r#|\\$)?[a-zA-Z_][a-zA-Z0-9_$]*{{/inline~}}
+{{#*inline "inlineGap"}}[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*{{/inline~}}
+{{#*inline "genericArguments"}}::<(?<arguments>(?:[^<>\\n]|<\\g<arguments>>)*)>{{/inline~}}
+{{#*inline "instanceEnd"}}(?=[;#()\\[{},>])|(?<![a-zA-Z0-9_$])(?=(?:pub|module|interface|package|function|struct|union|enum|type|gen|modport|const|param|assign|var|let|inst|bind|embed)\\b){{/inline~}}
+{{#*inline "declaration"}}
 				{
 					"begin": "(?<![a-zA-Z0-9_$]){{keyword}}(?![a-zA-Z0-9_$])",
 					"beginCaptures": {
@@ -10,9 +15,14 @@ const TMPL: &str = r###"{{#*inline "declaration"}}
 							"name": "keyword.other.veryl"
 						}
 					},
-					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
+					"end": "{{#if typed}}({{> identifier}})(?={{> inlineGap}}:{{> inlineGap}}type(?![a-zA-Z0-9_$]))|{{/if}}({{> identifier}})|(?=\\S)(?!//|/\\*)",
 					"endCaptures": {
+{{#if typed}}
 						"1": {
+							"name": "entity.name.type.veryl"
+						},
+{{/if}}
+						"{{#if typed}}2{{else}}1{{/if}}": {
 								"name": "{{scope}}.veryl"
 						}
 					},
@@ -29,6 +39,15 @@ const TMPL: &str = r###"{{#*inline "declaration"}}
 		"veryl"
 	],
 	"patterns": [
+		{
+			"include": "#embeds"
+		},
+		{
+			"include": "#attributes"
+		},
+		{
+			"include": "#instantiations"
+		},
 		{
 			"include": "#declarations"
 		},
@@ -52,6 +71,9 @@ const TMPL: &str = r###"{{#*inline "declaration"}}
 		},
 		{
 			"include": "#numbers"
+		},
+		{
+			"include": "#clock-domains"
 		},
 		{
 			"include": "#operators"
@@ -132,24 +154,230 @@ const TMPL: &str = r###"{{#*inline "declaration"}}
 {{> declaration keyword="package" scope="entity.name.type.namespace"}},
 {{> declaration keyword="function" scope="entity.name.function"}},
 {{> declaration keyword="struct" scope="entity.name.type.struct"}},
+{{> declaration keyword="union" scope="entity.name.type.union"}},
 {{> declaration keyword="enum" scope="entity.name.type.enum"}},
-{{> declaration keyword="param" scope="constant.other"}},
-{{> declaration keyword="const" scope="constant.other"}},
-			{
-				"match": "(?<![a-zA-Z0-9_$])(inst)[ \t]+((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)[ \t]*:(?!:)[ \t]*(?:'(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*[ \t]+)?((?:r#|\\$)?[a-zA-Z_][a-zA-Z0-9_$]*(?:[ \t]*::[ \t]*(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)*)",
-				"captures": {
-					"1": {
-						"name": "keyword.other.veryl"
-					},
-					"2": {
-						"name": "variable.other.identifier.veryl"
-					},
-					"3": {
-						"name": "entity.name.type.module.veryl"
-					}
-				}
-			}
+{{> declaration keyword="type" scope="entity.name.type"}},
+{{> declaration keyword="modport" scope="entity.name.type.interface.modport"}},
+{{> declaration keyword="param" scope="constant.other" typed=true}},
+{{> declaration keyword="const" scope="constant.other" typed=true}},
+{{> declaration keyword="gen" scope="constant.other" typed=true}}
 
+			]
+		},
+		"instantiations": {
+			"patterns": [
+				{
+					"begin": "(?<![a-zA-Z0-9_$])inst(?![a-zA-Z0-9_$])",
+					"beginCaptures": {
+						"0": {
+							"name": "keyword.other.veryl"
+						}
+					},
+					"end": "{{> instanceEnd}}",
+					"patterns": [
+						{
+							"include": "#comments"
+						},
+						{
+							"include": "#instance-name"
+						}
+					]
+				},
+				{
+					"begin": "(?<![a-zA-Z0-9_$])bind(?![a-zA-Z0-9_$])",
+					"beginCaptures": {
+						"0": {
+							"name": "keyword.other.veryl"
+						}
+					},
+					"end": "{{> instanceEnd}}",
+					"patterns": [
+						{
+							"include": "#comments"
+						},
+						{
+							"begin": "<-",
+							"beginCaptures": {
+								"0": {
+									"name": "keyword.operator.veryl"
+								}
+							},
+							"end": "{{> instanceEnd}}",
+							"patterns": [
+								{
+									"include": "#comments"
+								},
+								{
+									"include": "#instance-name"
+								}
+							]
+						},
+						{
+							"include": "#generics"
+						},
+						{
+							"include": "#operators"
+						},
+						{
+							"include": "#identifiers"
+						}
+					]
+				}
+			]
+		},
+		"instance-name": {
+			"begin": "{{> identifier}}",
+			"beginCaptures": {
+				"0": {
+					"name": "variable.other.identifier.veryl"
+				}
+			},
+			"end": "{{> instanceEnd}}",
+			"patterns": [
+				{
+					"include": "#comments"
+				},
+				{
+					"begin": ":(?!:)",
+					"end": "{{> instanceEnd}}",
+					"patterns": [
+						{
+							"include": "#comments"
+						},
+						{
+							"include": "#clock-domains"
+						},
+						{
+							"include": "#generics"
+						},
+						{
+							"name": "variable.other.identifier.veryl",
+							"match": "{{> scopedName}}(?={{> inlineGap}}(?:{{> genericArguments}})?{{> inlineGap}}::(?!<))"
+						},
+						{
+							"name": "variable.other.identifier.veryl",
+							"match": "{{> scopedName}}(?={{> inlineGap}}::<)(?!{{> inlineGap}}{{> genericArguments}})"
+						},
+						{
+							"include": "#operators"
+						},
+						{
+							"name": "entity.name.type.module.veryl",
+							"match": "{{> scopedName}}"
+						}
+					]
+				}
+			]
+		},
+		"clock-domains": {
+			"begin": "'(?=[a-zA-Z_ \\t]|\\n|/)",
+			"beginCaptures": {
+				"0": {
+					"name": "punctuation.definition.clock-domain.veryl"
+				}
+			},
+			"end": "({{> identifier}})|(?=\\S)(?!//|/\\*)",
+			"endCaptures": {
+				"1": {
+					"name": "constant.language.clock-domain.veryl"
+				}
+			},
+			"patterns": [
+				{
+					"include": "#comments"
+				}
+			]
+		},
+		"attributes": {
+			"name": "meta.attribute.veryl",
+			"begin": "#\\[",
+			"beginCaptures": {
+				"0": {
+					"name": "punctuation.definition.attribute.begin.veryl"
+				}
+			},
+			"end": "(\\])|(?=[;{}])",
+			"endCaptures": {
+				"1": {
+					"name": "punctuation.definition.attribute.end.veryl"
+				}
+			},
+			"patterns": [
+				{
+					"include": "#comments"
+				},
+				{
+					"include": "#strings"
+				},
+				{
+					"name": "entity.other.attribute-name.veryl",
+					"match": "{{> identifier}}(?={{> inlineGap}}(?:\\(|\\]))"
+				},
+				{
+					"include": "#identifiers"
+				}
+			]
+		},
+		"embeds": {
+			"begin": "(?<![a-zA-Z0-9_$])embed(?![a-zA-Z0-9_$])",
+			"beginCaptures": {
+				"0": {
+					"name": "keyword.other.veryl"
+				}
+			},
+			"end": "(?<=\\}\\}\\})|(?=[;}])",
+			"patterns": [
+				{
+					"include": "#comments"
+				},
+				{
+					"contentName": "meta.embedded.block.veryl",
+					"begin": "[{]{3}",
+					"end": "[}]{3}",
+					"patterns": [
+						{
+							"include": "#embed-content"
+						}
+					]
+				},
+				{
+					"include": "#identifiers"
+				}
+			]
+		},
+		"embed-content": {
+			"patterns": [
+				{
+					"match": "\\\\[^{}]"
+				},
+				{
+					"name": "meta.interpolation.veryl",
+					"begin": "\\\\[{]",
+					"end": "\\\\[}]",
+					"patterns": [
+						{
+							"include": "#comments"
+						},
+						{
+							"include": "#generics"
+						},
+						{
+							"include": "#operators"
+						},
+						{
+							"include": "#identifiers"
+						}
+					]
+				},
+				{
+					"begin": "[{]",
+					"end": "[}]",
+					"patterns": [
+						{
+							"include": "#embed-content"
+						}
+					]
+				}
 			]
 		},
 		"imports": {
@@ -187,6 +415,10 @@ const TMPL: &str = r###"{{#*inline "declaration"}}
 				}
 			},
 			"patterns": [
+				{
+					"name": "keyword.other.veryl",
+					"match": "(?<![a-zA-Z0-9_$])inst(?![a-zA-Z0-9_$])"
+				},
 				{
 					"include": "$self"
 				}

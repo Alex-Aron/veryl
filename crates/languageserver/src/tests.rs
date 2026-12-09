@@ -128,6 +128,99 @@ fn build_initialized() -> Request {
 
 #[tokio::test]
 #[ntest::timeout(10000)]
+async fn semantic_tokens_keep_local_styles_on_shorthand_connections() {
+    let project = tempfile::tempdir().unwrap();
+    let root = editor_project_root(&project);
+    std::fs::write(
+        root.join("Veryl.toml"),
+        "[project]\nname = \"connection_tokens\"\nversion = \"0.1.0\"\n[build]\nexclude_std = true\n",
+    )
+    .unwrap();
+    let file = root.join("top.veryl");
+    let source = "module Child #(param WIDTH: u32 = 8, param LANES: u32 = 1) (clk: input clock, enable: input logic) {}
+module Top #(param WIDTH: u32 = 8) (clk: input clock) {
+    let enabled: logic = 1;
+    /* 🦀 */ inst child: Child #(WIDTH, LANES: WIDTH) (clk, enable: enabled);
+}
+";
+    std::fs::write(&file, source).unwrap();
+    let uri = Url::from_file_path(file).unwrap();
+    let mut server = TestServer::new(Backend::new);
+    server
+        .send_request(
+            Request::build("initialize")
+                .params(json!({"capabilities": {"workspace": {"semanticTokens": {"refreshSupport": true}}}}))
+                .id(1)
+                .finish(),
+        )
+        .await;
+    let initialize = server.recv_response_skipping().await;
+    let legend = &initialize["result"]["capabilities"]["semanticTokensProvider"]["legend"];
+    let token_types = legend["tokenTypes"].as_array().unwrap();
+    let readonly = 1
+        << legend["tokenModifiers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|modifier| modifier == "readonly")
+            .unwrap();
+    server.send_request(build_initialized()).await;
+    server
+        .send_request(
+            Request::build("textDocument/didOpen")
+                .params(json!({"textDocument": {
+                    "uri": uri, "languageId": "veryl", "version": 1, "text": source,
+                }}))
+                .finish(),
+        )
+        .await;
+    wait_for_refresh(&mut server).await;
+    server
+        .send_request(
+            Request::build("textDocument/semanticTokens/full")
+                .params(json!({"textDocument": {"uri": uri}}))
+                .id(2)
+                .finish(),
+        )
+        .await;
+    let response = server.recv_response_skipping().await;
+    let tokens: SemanticTokens = serde_json::from_value(response["result"].clone()).unwrap();
+    let instantiation: Vec<_> = source.lines().nth(3).unwrap().encode_utf16().collect();
+    let mut line = 0;
+    let mut start = 0;
+    let mut actual = Vec::new();
+    for token in tokens.data {
+        line += token.delta_line;
+        start = if token.delta_line == 0 {
+            start + token.delta_start
+        } else {
+            token.delta_start
+        };
+        if line == 3 {
+            let name =
+                String::from_utf16(&instantiation[start as usize..(start + token.length) as usize])
+                    .unwrap();
+            let kind = token_types[token.token_type as usize].as_str().unwrap();
+            actual.push((name, kind, token.token_modifiers_bitset));
+        }
+    }
+    assert_eq!(
+        actual,
+        [
+            ("Child", "type", 0),
+            ("WIDTH", "variable", readonly),
+            ("LANES", "parameter", 0),
+            ("WIDTH", "variable", readonly),
+            ("clk", "property", 0),
+            ("enable", "parameter", 0),
+            ("enabled", "variable", 0),
+        ]
+        .map(|(name, kind, modifiers)| (name.to_owned(), kind, modifiers))
+    );
+}
+
+#[tokio::test]
+#[ntest::timeout(10000)]
 async fn semantic_tokens_refresh_after_editing_a_declaration_file() {
     check_semantic_tokens_after_declaration_edit(
         "package Types { const WIDTH: u32 = 8; }",
