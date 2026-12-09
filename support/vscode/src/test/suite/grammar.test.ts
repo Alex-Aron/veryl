@@ -123,11 +123,41 @@ suite('Veryl TextMate grammar', () => {
         assert.deepEqual(scopedTokens(text, 'storage.modifier').map(([word]) => word), ['input']);
     });
 
+    test('scopes parameter and constant declarations while typing', () => {
+        const text = [
+            'module Top #(param WIDTH: u32 = 8) {',
+            '    const /* comment */',
+            '        r#const = WIDTH;',
+            '    // param Hidden: u32',
+            '}',
+        ].join('\n');
+        assert.deepEqual(scopedTokens(text, 'constant.other'), [
+            ['WIDTH', 'constant.other.veryl'],
+            ['r#const', 'constant.other.veryl'],
+        ]);
+    });
+
+    test('scopes instantiated components without matching generic bounds', () => {
+        const text = [
+            'inst model_loader: bnn_model_loader #(BUS_WIDTH: WIDTH);',
+            "inst bus: 'domain Package::r#interface::<WIDTH>[2];",
+            'module Top::<T: inst Package::Proto> {}',
+        ].join('\n');
+        assert.deepEqual(scopedTokens(text, 'entity.name.type.module'), [
+            ['bnn_model_loader', 'entity.name.type.module.veryl'],
+            ['Package::r#interface', 'entity.name.type.module.veryl'],
+            ['Top', 'entity.name.type.module.veryl'],
+        ]);
+    });
+
     test('scopes dollar-prefixed identifiers', () => {
         const text = 'assign a = $clog2(WIDTH); inst w: $std::fifo; var t: $sv::Word;';
         assert.deepEqual(
             scopedTokens(text, 'variable.other.identifier').map(([word]) => word),
-            ['a', '$clog2', 'WIDTH', 'w', '$std', 'fifo', 't', '$sv', 'Word'],
+            ['a', '$clog2', 'WIDTH', 'w', 't', '$sv', 'Word'],
         );
+        assert.deepEqual(scopedTokens(text, 'entity.name.type.module'), [
+            ['$std::fifo', 'entity.name.type.module.veryl'],
+        ]);
     });
 });

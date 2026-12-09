@@ -32,6 +32,11 @@
   ],
   "main": "./out/extension.js",
   "contributes": {
+    "configurationDefaults": {
+      "[veryl]": {
+        "editor.semanticHighlighting.enabled": true
+      }
+    },
     "commands": [
       {
         "command": "veryl-vscode.restartServer",
@@ -116,6 +121,17 @@
           ".veryl"
         ],
         "configuration": "./language-configuration.json"
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "veryl",
+        "scopes": {
+          "variable.readonly": [
+            "constant.other.veryl",
+            "variable.other.constant.veryl"
+          ]
+        }
       }
     ],
     "grammars": [

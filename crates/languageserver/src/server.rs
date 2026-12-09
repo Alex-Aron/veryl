@@ -20,7 +20,7 @@ use tower_lsp_server::ls_types::*;
 use veryl_analyzer::namespace::Namespace;
 use veryl_analyzer::reference_table::{self, ReferenceCandidate};
 use veryl_analyzer::symbol::SymbolKind as VerylSymbolKind;
-use veryl_analyzer::symbol::{ParameterKind, Symbol, SymbolId, TbComponentKind, TypeKind};
+use veryl_analyzer::symbol::{Symbol, SymbolId, TbComponentKind, TypeKind};
 use veryl_analyzer::symbol_path::{SymbolPath, SymbolPathNamespace};
 use veryl_analyzer::symbol_table::{self, Import, PendingWatermark};
 use veryl_analyzer::{
@@ -29,6 +29,9 @@ use veryl_analyzer::{
 use veryl_formatter::Formatter;
 use veryl_metadata::{ComponentManifest, Metadata, MetadataError};
 use veryl_parser::resource_table::{self, PathId};
+use veryl_parser::veryl_grammar_trait::{
+    ComponentInstantiation, InstParameterItem, InstPortItem, Veryl,
+};
 use veryl_parser::veryl_token::{Token, TokenSource};
 use veryl_parser::veryl_walker::VerylWalker;
 use veryl_parser::{Finder, Parser, ParserError};
@@ -700,16 +703,19 @@ impl Server {
     }
 
     fn semantic_tokens(&mut self, url: &Url) {
-        let ret = url
-            .to_file_path()
-            .and_then(|path| resource_table::get_path_id(path.to_path_buf()))
-            .map(|path| {
-                let references = self.file_references(path);
-                SemanticTokensResult::Tokens(SemanticTokens {
-                    result_id: None,
-                    data: collect_semantic_tokens(path, references.as_deref()),
-                })
-            });
+        let ret = url.to_file_path().and_then(|path| {
+            let id = resource_table::get_path_id(path.to_path_buf())?;
+            let references = self.file_references(id);
+            let parser = self.parser_map.get(path.as_ref());
+            Some(SemanticTokensResult::Tokens(SemanticTokens {
+                result_id: None,
+                data: collect_semantic_tokens(
+                    id,
+                    references.as_deref(),
+                    parser.as_ref().map(|parser| &parser.veryl),
+                ),
+            }))
+        });
 
         self.snd
             .send_blocking(MsgFromServer::SemanticTokens(ret))
@@ -1856,19 +1862,55 @@ fn semantic_kind(kind: &VerylSymbolKind) -> Option<(semantic_legend::TokenType, 
         VerylSymbolKind::Union(_) | VerylSymbolKind::TypeDef(_) => (TokenType::Type, 0),
         VerylSymbolKind::Enum(_) => (TokenType::Enum, 0),
         VerylSymbolKind::EnumMember(_) => (TokenType::EnumMember, 0),
-        VerylSymbolKind::GenericConst(_) => (TokenType::Variable, READONLY),
-        VerylSymbolKind::Parameter(x) if matches!(x.kind, ParameterKind::Const) => {
+        VerylSymbolKind::GenericConst(_) | VerylSymbolKind::Parameter(_) => {
             (TokenType::Variable, READONLY)
         }
         _ => return None,
     })
 }
 
+struct InstantiationTokens<'a>(&'a mut Vec<(Token, semantic_legend::TokenType, u32)>);
+
+impl VerylWalker for InstantiationTokens<'_> {
+    fn component_instantiation(&mut self, arg: &ComponentInstantiation) {
+        let name = &arg.scoped_identifier;
+        let token = name.scoped_identifier_list.last().map_or_else(
+            || name.identifier(),
+            |item| &item.identifier.identifier_token,
+        );
+        self.0
+            .push((token.token, semantic_legend::TokenType::Type, 0));
+        if let Some(parameters) = &arg.component_instantiation_opt1 {
+            self.inst_parameter(&parameters.inst_parameter);
+        }
+        if let Some(ports) = &arg.component_instantiation_opt2 {
+            self.inst_port(&ports.inst_port);
+        }
+    }
+
+    fn inst_parameter_item(&mut self, arg: &InstParameterItem) {
+        self.0.push((
+            arg.identifier.identifier_token.token,
+            semantic_legend::TokenType::Parameter,
+            0,
+        ));
+    }
+
+    fn inst_port_item(&mut self, arg: &InstPortItem) {
+        self.0.push((
+            arg.identifier.identifier_token.token,
+            semantic_legend::TokenType::Parameter,
+            0,
+        ));
+    }
+}
+
 fn collect_semantic_tokens(
     path: PathId,
     refreshed_references: Option<&[(SymbolId, Token)]>,
+    syntax: Option<&Veryl>,
 ) -> Vec<SemanticToken> {
-    use semantic_legend::DECLARATION;
+    use semantic_legend::{DECLARATION, TokenType};
 
     let in_document = |token: Token| {
         matches!(token.source, TokenSource::File { path: source, .. } if source == path)
@@ -1899,6 +1941,9 @@ fn collect_semantic_tokens(
             tokens.push((reference, kind, modifiers));
         }
     }
+    if let Some(syntax) = syntax {
+        InstantiationTokens(&mut tokens).veryl(syntax);
+    }
 
     // Resolution can record the same span more than once. LSP tokens must not overlap.
     tokens.sort_unstable_by_key(|(token, kind, modifiers)| {
@@ -1906,6 +1951,8 @@ fn collect_semantic_tokens(
             token.pos,
             Reverse(token.length),
             modifiers & DECLARATION == 0,
+            // A shorthand connection is also a reference to a local symbol.
+            *kind != TokenType::Parameter,
             *kind,
         )
     });
@@ -1961,6 +2008,7 @@ pub mod semantic_legend {
         Enum,
         EnumMember,
         Variable,
+        Parameter,
     }
 
     pub(super) const DECLARATION: u32 = 1 << 0;
@@ -1975,6 +2023,7 @@ pub mod semantic_legend {
             SemanticTokenType::ENUM,
             SemanticTokenType::ENUM_MEMBER,
             SemanticTokenType::VARIABLE,
+            SemanticTokenType::PARAMETER,
         ]
     }
 
@@ -2004,27 +2053,38 @@ mod tests {
     const WIDTH: u32 = 8;
     function idle() -> State { return State::Idle; }
 }
+pub module Child #(
+    param WIDTH: u32 = 8,
+    param LANES: u32 = 1,
+) (i: input logic<WIDTH>, enable: input logic) {}
 ";
-        let uses = "module Top (out: output logic) {
+        let uses = "module Top #(param WIDTH: u32 = 8) (
+    out: output logic,
+    i: input logic<WIDTH>,
+    enabled: input logic,
+) {
     /* 🦀 */ let _state: Types::State = Types::State::Idle;
     var _frame: Types::Frame;
     var _word: Types::Word;
     let _call: Types::State = Types::idle();
     let _width: u32 = Types::WIDTH;
+    inst child:
+        Child #(WIDTH, LANES: WIDTH) (i, enable: enabled);
     assign out = 0;
 }
 ";
         let metadata = Metadata::create_default("semantic_test").unwrap();
         let analyzer = Analyzer::new(&metadata);
-        for (path, text) in [("types.veryl", definitions), ("top.veryl", uses)] {
-            let parser = Parser::parse(text, &path).unwrap();
-            let errors = analyzer.analyze_pass1("semantic_test", &parser.veryl);
+        let types = Parser::parse(definitions, &"types.veryl").unwrap();
+        let top = Parser::parse(uses, &"top.veryl").unwrap();
+        for syntax in [&types.veryl, &top.veryl] {
+            let errors = analyzer.analyze_pass1("semantic_test", syntax);
             assert!(errors.is_empty(), "{errors:?}");
         }
         let errors = Analyzer::analyze_post_pass1();
         assert!(errors.is_empty(), "{errors:?}");
 
-        fn decode(path: &str, source: &str) -> Vec<(String, u32, u32)> {
+        fn decode(path: &str, source: &str, syntax: &Veryl) -> Vec<(String, u32, u32)> {
             let lines: Vec<Vec<u16>> = source
                 .lines()
                 .map(|line| line.encode_utf16().collect())
@@ -2032,6 +2092,7 @@ mod tests {
             let tokens = collect_semantic_tokens(
                 resource_table::get_path_id(PathBuf::from(path)).unwrap(),
                 None,
+                Some(syntax),
             );
             let mut line = 0;
             let mut column = 0;
@@ -2057,7 +2118,7 @@ mod tests {
                 .collect()
         }
 
-        let tokens = decode("types.veryl", definitions);
+        let tokens = decode("types.veryl", definitions, &types.veryl);
         for (name, kind, modifiers) in [
             ("State", TokenType::Enum, DECLARATION),
             ("Idle", TokenType::EnumMember, DECLARATION),
@@ -2073,7 +2134,11 @@ mod tests {
         }
 
         let expected = [
+            ("WIDTH", TokenType::Variable, DECLARATION | READONLY),
             ("out", TokenType::Property, DECLARATION),
+            ("i", TokenType::Property, DECLARATION),
+            ("WIDTH", TokenType::Variable, READONLY),
+            ("enabled", TokenType::Property, DECLARATION),
             ("State", TokenType::Enum, 0),
             ("State", TokenType::Enum, 0),
             ("Idle", TokenType::EnumMember, 0),
@@ -2082,10 +2147,17 @@ mod tests {
             ("State", TokenType::Enum, 0),
             ("idle", TokenType::Function, 0),
             ("WIDTH", TokenType::Variable, READONLY),
+            ("Child", TokenType::Type, 0),
+            ("WIDTH", TokenType::Parameter, 0),
+            ("LANES", TokenType::Parameter, 0),
+            ("WIDTH", TokenType::Variable, READONLY),
+            ("i", TokenType::Parameter, 0),
+            ("enable", TokenType::Parameter, 0),
+            ("enabled", TokenType::Property, 0),
             ("out", TokenType::Property, 0),
         ]
         .map(|(name, kind, modifiers)| (name.into(), kind as u32, modifiers));
-        assert_eq!(decode("top.veryl", uses), expected);
+        assert_eq!(decode("top.veryl", uses, &top.veryl), expected);
     }
 
     fn manifest() -> ComponentManifest {

@@ -13,7 +13,7 @@ const TMPL: &str = r###"{{#*inline "declaration"}}
 					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
 					"endCaptures": {
 						"1": {
-							"name": "entity.name.{{kind}}.veryl"
+								"name": "{{scope}}.veryl"
 						}
 					},
 					"patterns": [
@@ -127,12 +127,28 @@ const TMPL: &str = r###"{{#*inline "declaration"}}
 		},
 		"declarations": {
 			"patterns": [
-{{> declaration keyword="module" kind="type.module"}},
-{{> declaration keyword="interface" kind="type.interface"}},
-{{> declaration keyword="package" kind="type.namespace"}},
-{{> declaration keyword="function" kind="function"}},
-{{> declaration keyword="struct" kind="type.struct"}},
-{{> declaration keyword="enum" kind="type.enum"}}
+{{> declaration keyword="module" scope="entity.name.type.module"}},
+{{> declaration keyword="interface" scope="entity.name.type.interface"}},
+{{> declaration keyword="package" scope="entity.name.type.namespace"}},
+{{> declaration keyword="function" scope="entity.name.function"}},
+{{> declaration keyword="struct" scope="entity.name.type.struct"}},
+{{> declaration keyword="enum" scope="entity.name.type.enum"}},
+{{> declaration keyword="param" scope="constant.other"}},
+{{> declaration keyword="const" scope="constant.other"}},
+			{
+				"match": "(?<![a-zA-Z0-9_$])(inst)[ \t]+((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)[ \t]*:(?!:)[ \t]*(?:'(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*[ \t]+)?((?:r#|\\$)?[a-zA-Z_][a-zA-Z0-9_$]*(?:[ \t]*::[ \t]*(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)*)",
+				"captures": {
+					"1": {
+						"name": "keyword.other.veryl"
+					},
+					"2": {
+						"name": "variable.other.identifier.veryl"
+					},
+					"3": {
+						"name": "entity.name.type.module.veryl"
+					}
+				}
+			}
 
 			]
 		},
