@@ -33,5 +33,10 @@ veryl-parser      = {version = "0.23.0", path = "../parser"}
 veryl-path        = {version = "0.23.0", path = "../path"}
 
 [dev-dependencies]
-ntest    = "0.10.0"
-tempfile = {workspace = true}
+criterion = {workspace = true}
+ntest     = "0.10.0"
+tempfile  = {workspace = true}
+
+[[bench]]
+name    = "semantic_tokens"
+harness = false

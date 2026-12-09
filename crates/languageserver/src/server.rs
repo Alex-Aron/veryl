@@ -1,12 +1,13 @@
-use crate::coordinates::{byte_position, parser_column, utf16_column};
+use crate::coordinates::{byte_range, parser_column, utf16_column};
 use crate::incremental::LsIncrementalMap;
 use crate::keyword::KEYWORDS;
+pub use crate::semantic_tokens::semantic_legend;
+use crate::semantic_tokens::{collect_semantic_tokens, is_keyword_token};
 use async_channel::{Receiver, Sender};
 use dashmap::DashMap;
 use futures::executor::block_on;
 use ropey::Rope;
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -29,9 +30,6 @@ use veryl_analyzer::{
 use veryl_formatter::Formatter;
 use veryl_metadata::{ComponentManifest, Metadata, MetadataError};
 use veryl_parser::resource_table::{self, PathId};
-use veryl_parser::veryl_grammar_trait::{
-    ComponentInstantiation, InstParameterItem, InstPortItem, Veryl,
-};
 use veryl_parser::veryl_token::{Token, TokenSource};
 use veryl_parser::veryl_walker::VerylWalker;
 use veryl_parser::{Finder, Parser, ParserError};
@@ -1215,15 +1213,6 @@ fn to_diag(err: miette::ErrReport, rope: &Rope) -> Diagnostic {
     )
 }
 
-fn byte_range(rope: &Rope, offset: usize, length: usize) -> Range {
-    let (line, column) = byte_position(rope, offset);
-    let (end_line, end_column) = byte_position(rope, offset.saturating_add(length));
-    Range::new(
-        Position::new(line, column),
-        Position::new(end_line, end_column),
-    )
-}
-
 fn label_to_related(
     label: &miette::LabeledSpan,
     source_code: &dyn miette::SourceCode,
@@ -1847,200 +1836,13 @@ fn completion_keyword() -> Vec<CompletionItem> {
     items
 }
 
-fn is_keyword_token(token: Token) -> bool {
-    let token_text = token.text.to_string();
-    KEYWORDS.contains(&token_text.as_str())
-}
-
-fn semantic_kind(kind: &VerylSymbolKind) -> Option<(semantic_legend::TokenType, u32)> {
-    use semantic_legend::{READONLY, TokenType};
-
-    Some(match kind {
-        VerylSymbolKind::Port(_) => (TokenType::Property, 0),
-        VerylSymbolKind::Function(_) => (TokenType::Function, 0),
-        VerylSymbolKind::Struct(_) => (TokenType::Struct, 0),
-        VerylSymbolKind::Union(_) | VerylSymbolKind::TypeDef(_) => (TokenType::Type, 0),
-        VerylSymbolKind::Enum(_) => (TokenType::Enum, 0),
-        VerylSymbolKind::EnumMember(_) => (TokenType::EnumMember, 0),
-        VerylSymbolKind::GenericConst(_) | VerylSymbolKind::Parameter(_) => {
-            (TokenType::Variable, READONLY)
-        }
-        _ => return None,
-    })
-}
-
-struct InstantiationTokens<'a>(&'a mut Vec<(Token, semantic_legend::TokenType, u32)>);
-
-impl VerylWalker for InstantiationTokens<'_> {
-    fn component_instantiation(&mut self, arg: &ComponentInstantiation) {
-        let name = &arg.scoped_identifier;
-        let token = name.scoped_identifier_list.last().map_or_else(
-            || name.identifier(),
-            |item| &item.identifier.identifier_token,
-        );
-        self.0
-            .push((token.token, semantic_legend::TokenType::Type, 0));
-        if let Some(parameters) = &arg.component_instantiation_opt1 {
-            self.inst_parameter(&parameters.inst_parameter);
-        }
-        if let Some(ports) = &arg.component_instantiation_opt2 {
-            self.inst_port(&ports.inst_port);
-        }
-    }
-
-    fn inst_parameter_item(&mut self, arg: &InstParameterItem) {
-        self.0.push((
-            arg.identifier.identifier_token.token,
-            semantic_legend::TokenType::Parameter,
-            0,
-        ));
-    }
-
-    fn inst_port_item(&mut self, arg: &InstPortItem) {
-        self.0.push((
-            arg.identifier.identifier_token.token,
-            semantic_legend::TokenType::Parameter,
-            0,
-        ));
-    }
-}
-
-fn collect_semantic_tokens(
-    path: PathId,
-    refreshed_references: Option<&[(SymbolId, Token)]>,
-    syntax: Option<&Veryl>,
-) -> Vec<SemanticToken> {
-    use semantic_legend::{DECLARATION, TokenType};
-
-    let in_document = |token: Token| {
-        matches!(token.source, TokenSource::File { path: source, .. } if source == path)
-            && token.length != 0
-    };
-    let mut tokens = Vec::new();
-    symbol_table::for_each_symbol_with_references(|symbol, references| {
-        let Some((kind, modifiers)) = semantic_kind(&symbol.kind) else {
-            return;
-        };
-        if in_document(symbol.token) {
-            tokens.push((symbol.token, kind, modifiers | DECLARATION));
-        }
-        if refreshed_references.is_none() {
-            for &reference in references {
-                if in_document(reference) && !is_keyword_token(reference) {
-                    tokens.push((reference, kind, modifiers));
-                }
-            }
-        }
-    });
-    for &(id, reference) in refreshed_references.unwrap_or_default() {
-        if in_document(reference)
-            && !is_keyword_token(reference)
-            && let Some(symbol) = symbol_table::get_shared(id)
-            && let Some((kind, modifiers)) = semantic_kind(&symbol.kind)
-        {
-            tokens.push((reference, kind, modifiers));
-        }
-    }
-    if let Some(syntax) = syntax {
-        InstantiationTokens(&mut tokens).veryl(syntax);
-    }
-
-    // Resolution can record the same span more than once. LSP tokens must not overlap.
-    tokens.sort_unstable_by_key(|(token, kind, modifiers)| {
-        (
-            token.pos,
-            Reverse(token.length),
-            modifiers & DECLARATION == 0,
-            // A shorthand connection is also a reference to a local symbol.
-            *kind != TokenType::Parameter,
-            *kind,
-        )
-    });
-
-    let mut data = Vec::new();
-    let mut sources = HashMap::new();
-    let mut previous = Position::default();
-    let mut previous_end = 0;
-    for (token, kind, modifiers) in tokens {
-        if token.pos < previous_end {
-            continue;
-        }
-        let text = sources
-            .entry(token.source)
-            .or_insert_with(|| Rope::from_str(&token.source.get_text()));
-        let end = token.pos + token.length;
-        if end as usize > text.len_bytes() {
-            continue;
-        }
-        let range = byte_range(text, token.pos as usize, token.length as usize);
-        let start = range.start;
-        if start.line != range.end.line || start.character >= range.end.character {
-            continue;
-        }
-
-        let delta_line = start.line - previous.line;
-        data.push(SemanticToken {
-            delta_line,
-            delta_start: if delta_line == 0 {
-                start.character - previous.character
-            } else {
-                start.character
-            },
-            length: range.end.character - start.character,
-            token_type: kind as u32,
-            token_modifiers_bitset: modifiers,
-        });
-        previous = start;
-        previous_end = end;
-    }
-    data
-}
-
-pub mod semantic_legend {
-    use super::*;
-
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    pub(super) enum TokenType {
-        Property,
-        Function,
-        Struct,
-        Type,
-        Enum,
-        EnumMember,
-        Variable,
-        Parameter,
-    }
-
-    pub(super) const DECLARATION: u32 = 1 << 0;
-    pub(super) const READONLY: u32 = 1 << 1;
-
-    pub fn get_token_types() -> Vec<SemanticTokenType> {
-        vec![
-            SemanticTokenType::PROPERTY,
-            SemanticTokenType::FUNCTION,
-            SemanticTokenType::STRUCT,
-            SemanticTokenType::TYPE,
-            SemanticTokenType::ENUM,
-            SemanticTokenType::ENUM_MEMBER,
-            SemanticTokenType::VARIABLE,
-            SemanticTokenType::PARAMETER,
-        ]
-    }
-
-    pub fn get_token_modifiers() -> Vec<SemanticTokenModifier> {
-        vec![
-            SemanticTokenModifier::DECLARATION,
-            SemanticTokenModifier::READONLY,
-        ]
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use veryl_metadata::component_manifest::{
         ManifestGroup, ManifestMember, ManifestMethod, ManifestParam, ManifestPort,
     };
+    use veryl_parser::veryl_grammar_trait::Veryl;
 
     #[test]
     fn semantic_tokens_include_declarations_and_cross_file_references() {

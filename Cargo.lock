@@ -6377,6 +6377,7 @@ name = "veryl-ls"
 version = "0.23.0"
 dependencies = [
  "async-channel",
+ "codspeed-criterion-compat",
  "dashmap",
  "futures",
  "miette",

@@ -1,4 +1,5 @@
 use ropey::Rope;
+use tower_lsp_server::ls_types::{Position, Range};
 
 /// Converts a UTF-8 byte offset to a zero-based LSP UTF-16 position.
 pub fn byte_position(text: &Rope, offset: usize) -> (u32, u32) {
@@ -12,6 +13,16 @@ pub fn byte_position(text: &Rope, offset: usize) -> (u32, u32) {
         .map(char::len_utf16)
         .sum::<usize>();
     (line as u32, column as u32)
+}
+
+/// Converts a UTF-8 byte span `(offset, length)` to an LSP `Range`.
+pub fn byte_range(rope: &Rope, offset: usize, length: usize) -> Range {
+    let (line, column) = byte_position(rope, offset);
+    let (end_line, end_column) = byte_position(rope, offset.saturating_add(length));
+    Range::new(
+        Position::new(line, column),
+        Position::new(end_line, end_column),
+    )
 }
 
 /// Converts an LSP UTF-16 column to a one-based parser scalar column.
