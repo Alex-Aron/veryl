@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 mod backend;
+mod completion;
 pub mod coordinates;
 mod hover;
 mod incremental;

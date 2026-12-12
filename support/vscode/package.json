@@ -34,7 +34,13 @@
   "contributes": {
     "configurationDefaults": {
       "[veryl]": {
-        "editor.semanticHighlighting.enabled": true
+        "editor.semanticHighlighting.enabled": true,
+        "editor.quickSuggestions": {
+          "other": "on",
+          "comments": "off",
+          "strings": "off"
+        },
+        "editor.tabCompletion": "on"
       }
     },
     "commands": [

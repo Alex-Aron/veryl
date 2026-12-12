@@ -807,6 +807,96 @@ async fn completion_in_unparsable_document() {
 
 #[tokio::test]
 #[ntest::timeout(60000)]
+async fn completion_keeps_local_signals_while_typing() {
+    let (_project, uri) = completion_project();
+    let mut server = TestServer::new(Backend::new);
+    server.send_request(build_initialize(1)).await;
+    assert!(server.recv_response().await.is_ok());
+    server.send_request(build_initialized()).await;
+    assert_eq!(
+        server.recv_notification().await.method(),
+        "window/logMessage"
+    );
+
+    let code = concat!(
+        "module counter (count_enable: input logic) {\n",
+        "    var count_value: logic;\n",
+        "    function read () -> logic {\n",
+        "        return count_value;\n",
+        "    }\n",
+        "}\n",
+        "module other { var count_unrelated: logic; }\n",
+    );
+    server
+        .send_request(build_did_open_at(uri.clone(), code))
+        .await;
+
+    let typed_line = "        return count_";
+    let broken = code.replace("        return count_value;", &format!("\n{typed_line}"));
+    let renamed = broken.replace("var count_value:", "var count_output:");
+    for (step, (text, line, expected)) in [
+        (code, 3, &["count_enable", "count_value"][..]),
+        (&broken, 4, &["count_enable", "count_value"][..]),
+        (&renamed, 4, &["count_enable"][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if step > 0 {
+            let params = json!({
+                "textDocument": {"uri": uri, "version": step},
+                "contentChanges": [{"text": text}]
+            });
+            server
+                .send_request(
+                    Request::build("textDocument/didChange")
+                        .params(params)
+                        .finish(),
+                )
+                .await;
+        }
+        let params = json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": typed_line.len()},
+        });
+        server
+            .send_request(
+                Request::build("textDocument/completion")
+                    .params(params)
+                    .id(step as i64 + 2)
+                    .finish(),
+            )
+            .await;
+
+        let response = server.recv_response_skipping().await;
+        let items = response["result"].as_array().unwrap();
+        let mut matches = items
+            .iter()
+            .filter(|item| item["label"].as_str().unwrap().starts_with("count_"))
+            .collect::<Vec<_>>();
+        matches.sort_by_key(|item| item["label"].as_str().unwrap());
+        assert_eq!(
+            matches
+                .iter()
+                .map(|item| item["label"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected,
+        );
+        for item in matches {
+            assert_eq!(item["textEdit"]["newText"], item["label"]);
+            assert_eq!(
+                item["textEdit"]["range"],
+                json!({
+                    "start": {"line": line, "character": "        return ".len()},
+                    "end": {"line": line, "character": typed_line.len()},
+                })
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ntest::timeout(60000)]
 async fn did_open() {
     let mut server = TestServer::new(Backend::new);
 

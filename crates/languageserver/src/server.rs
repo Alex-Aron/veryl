@@ -1,3 +1,4 @@
+use crate::completion::{CompletionSnapshot, is_variable, scope_range, visible_in};
 use crate::coordinates::{byte_range, parser_column, utf16_column};
 use crate::hover::{EvaluatedInfo, component_documentation, hover_at, symbol_at_finder};
 use crate::incremental::LsIncrementalMap;
@@ -21,8 +22,9 @@ use tower_lsp_server::ls_types::Uri as Url;
 use tower_lsp_server::ls_types::*;
 use veryl_analyzer::namespace::Namespace;
 use veryl_analyzer::reference_table::{self, ReferenceCandidate};
+use veryl_analyzer::scope;
 use veryl_analyzer::symbol::SymbolKind as VerylSymbolKind;
-use veryl_analyzer::symbol::{Symbol, SymbolId, TbComponentKind, TypeKind};
+use veryl_analyzer::symbol::{Symbol, SymbolId, TbComponentKind, TypeKind, peek_symbol_id};
 use veryl_analyzer::symbol_table::{self, Import, PendingWatermark};
 use veryl_analyzer::{Analyzer, AnalyzerError, Context, component_manifest_table, fragment_cache};
 use veryl_formatter::Formatter;
@@ -156,6 +158,7 @@ pub struct Server {
     snd: Sender<MsgFromServer>,
     document_map: DashMap<PathBuf, Rope>,
     parser_map: DashMap<PathBuf, Parser>,
+    completion_snapshots: HashMap<PathBuf, CompletionSnapshot>,
     metadata_map: DashMap<PathBuf, Metadata>,
     cache_dir: PathBuf,
     lsp_token: i32,
@@ -208,6 +211,7 @@ impl Server {
             snd,
             document_map: DashMap::new(),
             parser_map: DashMap::new(),
+            completion_snapshots: HashMap::new(),
             metadata_map: DashMap::new(),
             cache_dir: veryl_path::cache_path(),
             lsp_token: 0,
@@ -363,6 +367,7 @@ impl Server {
             return;
         }
         self.parser_map.remove(path.as_ref());
+        self.completion_snapshots.remove(path.as_ref());
         let path = path.into_owned();
         self.pending_diagnostics.remove(url);
         if !self.background_tasks.is_empty() {
@@ -528,46 +533,68 @@ impl Server {
         context: &Option<CompletionContext>,
     ) {
         let source_column = self.source_column(url, line, column);
-        let ret = if let Some(context) = context {
-            match context.trigger_kind {
-                CompletionTriggerKind::TRIGGER_CHARACTER => {
-                    let trigger = context.trigger_character.as_ref().unwrap();
-                    if trigger == "." {
-                        if let Some(text) = self.get_line(url, line) {
-                            let text = text.split_whitespace().last().unwrap();
+        let ret = match context.as_ref().map(|x| x.trigger_kind) {
+            Some(CompletionTriggerKind::TRIGGER_CHARACTER) => {
+                let trigger = context
+                    .as_ref()
+                    .and_then(|x| x.trigger_character.as_deref());
+                match trigger {
+                    Some(".") => self
+                        .get_line(url, line)
+                        .and_then(|text| {
+                            let text = text.split_whitespace().last()?;
                             let text = text.trim_matches(|c| !char::is_alphanumeric(c));
-                            let items = completion_member(url, line, source_column, text);
-                            Some(CompletionResponse::Array(items))
-                        } else {
-                            None
-                        }
-                    } else if self.config.use_operator_completion {
+                            Some(completion_member(url, line, source_column, text))
+                        })
+                        .map(CompletionResponse::Array),
+                    Some(trigger) if self.config.use_operator_completion => {
                         completion_operator(line, column, trigger)
-                    } else {
-                        None
                     }
+                    _ => None,
                 }
-                CompletionTriggerKind::INVOKED => {
-                    let mut items = if let Ok(metadata) = self.get_metadata(url) {
-                        completion_symbol(&metadata, url, line, source_column)
-                    } else {
-                        vec![]
-                    };
-                    items.append(&mut completion_keyword());
-                    if let Some(text) = self.get_line(url, line) {
-                        set_completion_edit_ranges(&mut items, &text, line, source_column);
-                    }
-                    Some(CompletionResponse::Array(items))
-                }
-                _ => None,
             }
-        } else {
             None
+            | Some(
+                CompletionTriggerKind::INVOKED
+                | CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS,
+            ) => {
+                let mut items = if let Ok(metadata) = self.get_metadata(url) {
+                    let container = current_namespace(url, line, source_column);
+                    let lexical = self.completion_namespace(url, line, source_column);
+                    completion_symbol(&metadata, container.as_ref(), lexical.as_ref())
+                } else {
+                    vec![]
+                };
+                if let Some(path) = url.to_file_path()
+                    && !self.parser_map.contains_key(path.as_ref())
+                    && let Some(snapshot) = self.completion_snapshots.get(path.as_ref())
+                    && let Some(text) = self.document_map.get(path.as_ref())
+                {
+                    items.extend(snapshot.items(&text, line, source_column));
+                }
+                items.append(&mut completion_keyword());
+                if let Some(text) = self.get_line(url, line) {
+                    set_completion_edit_ranges(&mut items, &text, line, source_column);
+                }
+                Some(CompletionResponse::Array(items))
+            }
+            _ => None,
         };
 
         self.snd
             .send_blocking(MsgFromServer::Completion(ret))
             .unwrap();
+    }
+
+    fn completion_namespace(&self, url: &Url, line: usize, column: usize) -> Option<Namespace> {
+        let path = url.to_file_path()?;
+        let parser = self.parser_map.get(path.as_ref())?;
+        let mut finder = Finder::new();
+        finder.line = line as u32;
+        finder.column = column.saturating_sub(1).max(1) as u32;
+        finder.veryl(&parser.veryl);
+        let (scope, context) = scope::token_scope(finder.token?.id)?;
+        Some(scope::namespace(scope, &context))
     }
 
     fn symbol_at(&self, url: &Url, line: usize, column: usize) -> Option<Rc<Symbol>> {
@@ -1010,10 +1037,19 @@ impl Server {
                             let mut ir = veryl_analyzer::ir::Ir::default();
                             let imports = symbol_table::pending_watermark();
                             let candidates = reference_table::candidates_len();
+                            let first_symbol = peek_symbol_id() + 1;
                             let mut errors = analyzer.analyze_pass1(prj, &x.veryl);
                             if let Some(path_id) = path_id {
                                 self.document_inputs
                                     .insert(path_id, DocumentInputs::capture(imports, candidates));
+                                self.completion_snapshots.insert(
+                                    path.to_path_buf(),
+                                    CompletionSnapshot::capture(
+                                        path_id,
+                                        &rope,
+                                        first_symbol..peek_symbol_id() + 1,
+                                    ),
+                                );
                             }
                             self.apply_project_imports();
                             errors.append(&mut Analyzer::analyze_post_pass1());
@@ -1096,6 +1132,7 @@ impl Server {
         if let Some(path) = url.to_file_path()
             && let Some(path_id) = resource_table::get_path_id(path.to_path_buf())
         {
+            self.completion_snapshots.remove(path.as_ref());
             self.drop_document(path_id, None);
             if self.background_tasks.is_empty() {
                 self.update_project_after_disk_change();
@@ -1523,24 +1560,23 @@ fn completion_member(url: &Url, line: usize, column: usize, text: &str) -> Vec<C
 
 fn completion_symbol(
     metadata: &Metadata,
-    url: &Url,
-    line: usize,
-    column: usize,
+    container: Option<&Namespace>,
+    lexical: Option<&Namespace>,
 ) -> Vec<CompletionItem> {
-    let current_namespace = current_namespace(url, line, column);
-
     let mut items = Vec::new();
 
     // Not interned yet when no source of the project has been analyzed, e.g. every open
     // file has a syntax error.
     let prj = resource_table::insert_str(&metadata.project.name);
 
-    for symbol in symbol_table::get_all() {
+    for symbol in symbol_table::get_filtered(|_| true) {
         let top_level_item = symbol.namespace.paths.len() <= 1;
-        let current_item = if let Some(ref x) = current_namespace {
-            symbol.namespace.included(x)
+        let current_item = if is_variable(&symbol) {
+            lexical
+                .or(container)
+                .is_some_and(|namespace| visible_in(&symbol, namespace))
         } else {
-            false
+            container.is_some_and(|namespace| symbol.namespace.included(namespace))
         };
         // External components live under `$comp::(<project>::)?`, which
         // is deeper than the top-level filter allows for the dependency form.
@@ -1565,8 +1601,8 @@ fn completion_symbol(
             } else {
                 format!("{}::", symbol.namespace.paths[0])
             };
-            let (new_text, kind) = match symbol.kind {
-                VerylSymbolKind::Module(ref x) if !x.is_proto => {
+            let (new_text, kind) = match &symbol.kind {
+                VerylSymbolKind::Module(x) if !x.is_proto => {
                     let mut ports = String::new();
                     for port in &x.ports {
                         ports.push_str(&format!("{}, ", port.name()));
@@ -1574,15 +1610,15 @@ fn completion_symbol(
                     let text = format!("{}{} ({});", prefix, symbol.token.text, ports);
                     (text, Some(CompletionItemKind::CLASS))
                 }
-                VerylSymbolKind::Interface(ref x) if !x.is_proto => {
+                VerylSymbolKind::Interface(x) if !x.is_proto => {
                     let text = format!("{}{} ();", prefix, symbol.token.text);
                     (text, Some(CompletionItemKind::INTERFACE))
                 }
-                VerylSymbolKind::Package(ref x) if !x.is_proto => {
+                VerylSymbolKind::Package(x) if !x.is_proto => {
                     let text = format!("{}{}::", prefix, symbol.token.text);
                     (text, Some(CompletionItemKind::MODULE))
                 }
-                VerylSymbolKind::TbComponent(ref x) => {
+                VerylSymbolKind::TbComponent(x) => {
                     if let TbComponentKind::External(key) = x.kind {
                         let manifest = component_manifest_table::get(key);
                         let text = component_new_text(
@@ -1601,7 +1637,7 @@ fn completion_symbol(
                     let text = format!("{}{}", prefix, symbol.token.text);
                     (text, Some(CompletionItemKind::VARIABLE))
                 }
-                VerylSymbolKind::Function(ref x) if !x.is_proto => {
+                VerylSymbolKind::Function(x) if !x.is_proto => {
                     let text = format!("{}{}", prefix, symbol.token.text);
                     (text, Some(CompletionItemKind::FUNCTION))
                 }
@@ -1646,43 +1682,12 @@ fn current_namespace(url: &Url, line: usize, column: usize) -> Option<Namespace>
     let path = url.to_file_path()?;
     let url = resource_table::get_path_id(path.to_path_buf())?;
 
-    let mut ret = None;
-    let mut ret_func = None;
-    for symbol in symbol_table::get_all() {
-        match symbol.kind {
-            VerylSymbolKind::Module(x)
-                if !x.is_proto && x.range.include(url, line as u32, column as u32) =>
-            {
-                let mut namespace = symbol.namespace;
-                namespace.push(symbol.token.text);
-                ret = Some(namespace);
-            }
-            VerylSymbolKind::Function(x)
-                if !x.is_proto && x.range.include(url, line as u32, column as u32) =>
-            {
-                let mut namespace = symbol.namespace;
-                namespace.push(symbol.token.text);
-                ret_func = Some(namespace);
-            }
-            VerylSymbolKind::Interface(x)
-                if !x.is_proto && x.range.include(url, line as u32, column as u32) =>
-            {
-                let mut namespace = symbol.namespace;
-                namespace.push(symbol.token.text);
-                ret = Some(namespace);
-            }
-            VerylSymbolKind::Package(x)
-                if !x.is_proto && x.range.include(url, line as u32, column as u32) =>
-            {
-                let mut namespace = symbol.namespace;
-                namespace.push(symbol.token.text);
-                ret = Some(namespace);
-            }
-            _ => (),
-        }
-    }
-
-    ret_func.or(ret)
+    symbol_table::get_filtered(|symbol| {
+        scope_range(symbol).is_some_and(|range| range.include(url, line as u32, column as u32))
+    })
+    .into_iter()
+    .max_by_key(|symbol| symbol.namespace.depth())
+    .map(|symbol| symbol.inner_namespace())
 }
 
 /// Replaces the typed text that each item's insert text starts with, so `$cl` completes to
