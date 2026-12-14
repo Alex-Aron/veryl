@@ -214,6 +214,8 @@ pub struct Ir {
     pub comb_touched_offsets: std::sync::Arc<crate::HashSet<crate::ir::VarOffset>>,
     /// See `Module::event_comb_writes`.
     pub event_comb_writes: HashMap<Event, Option<Vec<(isize, isize)>>>,
+    /// See `Module::event_access`.
+    pub event_access: HashMap<Event, Option<module::EventAccess>>,
     /// See `Module::gate_state_base`.
     pub gate_state_base: u32,
     /// See `Module::event_gate_flags`.
@@ -363,6 +365,7 @@ impl Ir {
             fused_comb_offsets: module.fused_comb_offsets,
             comb_touched_offsets: module.comb_touched_offsets,
             event_comb_writes: module.event_comb_writes,
+            event_access: module.event_access,
             gate_state_base: module.gate_state_base,
             event_gate_flags: module.event_gate_flags,
             settle_info: module.settle_info,
@@ -1639,6 +1642,14 @@ pub fn build_ir(ir: &air::Ir, top: StrId, config: &Config) -> Result<Ir, Simulat
 }
 
 /// Build using a cache already bound to its session's IR and configuration.
+/// Forget the dataflow settles kept across build sessions, so the next build
+/// compiles them again: benchmarks measure a cold build with it.
+#[doc(hidden)]
+pub fn clear_dataflow_cache() {
+    #[cfg(not(target_family = "wasm"))]
+    opt::dataflow::cache_clear();
+}
+
 pub fn build_ir_cached(top: StrId, cache: &mut ProtoModuleCache<'_>) -> Result<Ir, SimulatorError> {
     cache.build_ir(top)
 }

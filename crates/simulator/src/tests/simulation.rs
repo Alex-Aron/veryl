@@ -3818,6 +3818,100 @@ fn inst_port_default_value_connected_not_folded() {
 }
 
 #[test]
+fn inst_array_port_default_value() {
+    // An unpacked array input port takes an array literal as its default,
+    // which an unconnected instance reads element by element.
+    let code = r#"
+    module Sub (
+        i_a: input  logic<8> [4] = '{default: 8'h5a}         ,
+        i_b: input  logic<8> [4] = '{8'h1, 8'h2, 8'h3, 8'h4},
+        o_a: output logic<8>                                 ,
+        o_b: output logic<8>                                 ,
+    ) {
+        assign o_a = i_a[0] ^ i_a[3] ^ i_b[2];
+        assign o_b = i_b[0] + i_b[3];
+    }
+
+    module Top (
+        o_open_a: output logic<8>,
+        o_open_b: output logic<8>,
+        o_conn_b: output logic<8>,
+    ) {
+        var arr: logic<8> [4];
+        assign arr = '{8'h10, 8'h20, 8'h30, 8'h40};
+        inst s_open: Sub (
+            o_a: o_open_a,
+            o_b: o_open_b,
+        );
+        inst s_conn: Sub (
+            i_b: arr     ,
+            o_a: _       ,
+            o_b: o_conn_b,
+        );
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+
+        assert_eq!(sim.get("o_open_a").unwrap(), Value::new(0x03, 8, false));
+        assert_eq!(sim.get("o_open_b").unwrap(), Value::new(0x05, 8, false));
+        assert_eq!(sim.get("o_conn_b").unwrap(), Value::new(0x50, 8, false));
+    }
+}
+
+#[test]
+fn inst_multi_dim_array_port_default_value() {
+    // A multi-dimensional array port and an array of structs take their
+    // defaults element by element in the same row-major order.
+    let code = r#"
+    package Pkg {
+        struct Pair {
+            hi: logic<4>,
+            lo: logic<4>,
+        }
+    }
+
+    module Sub (
+        i_m: input  logic<8>  [2, 3] = '{'{8'h1, 8'h2, 8'h3}, '{8'h4, 8'h5, 8'h6}},
+        i_s: input  Pkg::Pair [2]    = '{default: 8'hc3}                         ,
+        o_m: output logic<8>                                                     ,
+        o_s: output logic<8>                                                     ,
+    ) {
+        assign o_m = {i_m[0][2], 4'h0} | i_m[1][0];
+        assign o_s = {i_s[1].lo, i_s[0].hi};
+    }
+
+    module Top (
+        o_m: output logic<8>,
+        o_s: output logic<8>,
+    ) {
+        inst s: Sub (
+            o_m,
+            o_s,
+        );
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+
+        assert_eq!(sim.get("o_m").unwrap(), Value::new(0x34, 8, false));
+        assert_eq!(sim.get("o_s").unwrap(), Value::new(0x3c, 8, false));
+    }
+}
+
+#[test]
 fn inst_array_input_port() {
     let code = r#"
     module Top (
@@ -4992,6 +5086,53 @@ b00000000000000000000000000010100 "
 b00000000000000000000000001000110 #
 "#;
         assert_eq!(dump, exp);
+    }
+}
+
+#[test]
+fn dump_vcd_custom_timescale() {
+    // A step of 2500ps has no VCD spelling of its own, so it is written as
+    // a 100ps timescale with each timestamp scaled by 25.
+    let code = r#"
+    module Top (
+        a: input  logic<8>,
+        b: output logic<8>,
+    ) {
+        assign b = a;
+    }
+    "#;
+
+    let timescale: veryl_metadata::WaveFormTimescale = "2500ps".parse().unwrap();
+    for config in Config::all() {
+        dbg!(&config);
+
+        let ir = analyze(code, &config);
+
+        use crate::wave_dumper::WaveDumper;
+        let dump_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dumper = WaveDumper::new_vcd_with_timescale(
+            Box::new(crate::wave_dumper::SharedVec(dump_buf.clone())),
+            timescale,
+        );
+        let mut sim = Simulator::new(ir, Some(dumper));
+
+        for i in 0..3 {
+            sim.set("a", Value::new(i + 1, 8, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            sim.time += 1;
+        }
+
+        drop(sim);
+        let dump = String::from_utf8(
+            std::sync::Arc::try_unwrap(dump_buf)
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(dump.starts_with("$timescale 100 ps $end\n"), "{dump}");
+        let times: Vec<&str> = dump.lines().filter(|l| l.starts_with('#')).collect();
+        assert_eq!(times, ["#0", "#25", "#50"]);
     }
 }
 
@@ -19169,29 +19310,32 @@ fn hazard_block_phantom_cycle_not_a_loop() {
     }
 }
 
-// Regression (#3543): a bitwise operator keeps each result bit tied to the
-// same bit of its operands, so `v[4] = m[8]` with `m = f(v)` reads only
-// `v[8]` and closes no loop.  Inside a child instance `v` is split into the
-// parts it is written by, and `f` then sees their concatenation.
+// Regression (#3543, #3841): a bitwise operator or an `as` cast keeps each
+// result bit tied to the same bit of its operands, so `v[4] = m[8]` with
+// `m = f(v)` reads only `v[8]` and closes no loop.  Inside a child instance
+// `v` is split into the parts it is written by, and `f` then sees their
+// concatenation.
 #[test]
 fn bitwise_operator_is_not_a_comb_loop_at_bit_level() {
     type Model = fn(u64) -> u64;
-    let cases: [(&str, Model); 4] = [
-        ("16'h0110 & v", |v| 0x0110 & v),
-        ("16'h0000 | v", |v| v),
-        ("v ^ 16'h00ff", |v| v ^ 0x00ff),
-        ("~v", |v| !v & 0xffff),
+    let cases: [(&str, usize, Model); 6] = [
+        ("16'h0110 & v", 16, |v| 0x0110 & v),
+        ("16'h0000 | v", 16, |v| v),
+        ("v ^ 16'h00ff", 16, |v| v ^ 0x00ff),
+        ("~v", 16, |v| !v & 0xffff),
+        ("v as 16", 16, |v| v),
+        ("v as 32", 32, |v| v),
     ];
 
-    for (expr, f) in cases {
+    for (expr, width, f) in cases {
         let code = format!(
             r#"
     module Core (
         a: input  logic<16>,
-        o: output logic<16>,
+        o: output logic<{width}>,
     ) {{
         var v: logic<16>;
-        var m: logic<16>;
+        var m: logic<{width}>;
 
         assign m       = {expr};
         assign v[4]    = m[8];
@@ -19203,7 +19347,7 @@ fn bitwise_operator_is_not_a_comb_loop_at_bit_level() {
 
     module Top (
         a: input  logic<16>,
-        o: output logic<16>,
+        o: output logic<{width}>,
     ) {{
         inst u: Core ( a, o );
     }}
@@ -19219,7 +19363,125 @@ fn bitwise_operator_is_not_a_comb_loop_at_bit_level() {
                     let v = (a & !0x0010) | (((f(a) >> 8) & 1) << 4);
                     sim.set("a", Value::new(a, 16, false));
                     sim.step(&Event::clock(VarId::SYNTHETIC));
-                    assert_eq!(sim.get("o").unwrap(), Value::new(f(v), 16, false));
+                    assert_eq!(sim.get("o").unwrap(), Value::new(f(v), width, false));
+                }
+            }
+        }
+    }
+}
+
+// A truncating cast reads only the bits it keeps: `w = v as 8` does not read
+// `v[12]`, so `v[12] = w[4]` closes no loop.  Inside a child instance `v` is
+// the concatenation of the parts it is written by.  A loop through a kept bit
+// is still found.
+#[test]
+fn truncating_cast_is_not_a_comb_loop_at_bit_level() {
+    for ty in ["logic<16>", "signed logic<16>"] {
+        for (low, looped) in [("a[11:0]", false), ("{a[11:5], ~w[4], a[3:0]}", true)] {
+            let code = format!(
+                r#"
+    module Core (
+        a: input  logic<16>,
+        o: output logic<16>,
+    ) {{
+        var v: {ty};
+        var w: logic<8>;
+
+        assign w        = v as 8;
+        assign v[12]    = w[4];
+        assign v[15:13] = a[15:13];
+        assign v[11:0]  = {low};
+
+        assign o = {{v[15:8], w}};
+    }}
+
+    module Top (
+        a: input  logic<16>,
+        o: output logic<16>,
+    ) {{
+        inst u: Core ( a, o );
+    }}
+    "#
+            );
+
+            for top in ["Core", "Top"] {
+                for config in Config::all() {
+                    dbg!(ty, low, top, &config);
+                    if looped {
+                        assert!(analyze_top_allowing_comb_loop(&code, &config, top).is_err());
+                        continue;
+                    }
+                    let ir = analyze_top(&code, &config, top).unwrap();
+                    let mut sim = Simulator::new(ir, None);
+                    for a in [0x0000, 0x0010, 0xefef, 0xffff, 0x1234] {
+                        let v = (a & !0x1000) | (((a >> 4) & 1) << 12);
+                        sim.set("a", Value::new(a, 16, false));
+                        sim.step(&Event::clock(VarId::SYNTHETIC));
+                        assert_eq!(sim.get("o").unwrap(), Value::new(v, 16, false));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A concatenation destructure reads only the part of the source each target
+// takes: `x[0]` is `v[12]`, so `v[4] = x[0]` closes no loop.  A sign extension
+// reads the top bit, a select reads its condition whole.
+#[test]
+fn concat_destructure_is_not_a_comb_loop_at_bit_level() {
+    type Model = fn(u64, u64) -> u64;
+    let cases: [(&str, &str, Model); 5] = [
+        ("logic<16>", "{4'h0, v}", |_, v| v),
+        ("logic<16>", "v as 20", |_, v| v),
+        ("signed logic<16>", "v as 20", |_, v| {
+            if v & 0x8000 != 0 { v | 0xf_0000 } else { v }
+        }),
+        ("logic<16>", "{v[3:0], v[15:8] repeat 2}", |_, v| {
+            ((v & 0xf) << 16) | ((v >> 8) << 8) | (v >> 8)
+        }),
+        ("logic<16>", "if a[15] ? {4'h0, v} : {4'hf, v}", |a, v| {
+            if a & 0x8000 != 0 { v } else { v | 0xf_0000 }
+        }),
+    ];
+    for (ty, expr, f) in cases {
+        let code = format!(
+            r#"
+    module Core (
+        a: input  logic<16>,
+        o: output logic<20>,
+    ) {{
+        var v: {ty};
+        var x: logic<8>;
+        var y: logic<12>;
+
+        assign {{x, y}}  = {expr};
+        assign v[4]    = x[0];
+        assign v[15:5] = a[15:5];
+        assign v[3:0]  = a[3:0];
+
+        assign o = {{x, y}};
+    }}
+
+    module Top (
+        a: input  logic<16>,
+        o: output logic<20>,
+    ) {{
+        inst u: Core ( a, o );
+    }}
+    "#
+        );
+
+        for top in ["Core", "Top"] {
+            for config in Config::all() {
+                dbg!(ty, expr, top, &config);
+                let ir = analyze_top(&code, &config, top).unwrap();
+                let mut sim = Simulator::new(ir, None);
+                for a in [0x0000, 0x1000, 0xefef, 0xffff, 0x1234] {
+                    let v = (a & !0x0010) | (((a >> 12) & 1) << 4);
+                    sim.set("a", Value::new(a, 16, false));
+                    sim.step(&Event::clock(VarId::SYNTHETIC));
+                    assert_eq!(sim.get("o").unwrap(), Value::new(f(a, v), 20, false));
                 }
             }
         }
@@ -24183,7 +24445,7 @@ fn inst_output_concat_narrower_than_port() {
     for config in Config::all() {
         dbg!(&config);
 
-        let ir = analyze(code, &config);
+        let ir = analyze_top_inner(code, &config, "Top", Allowed::MismatchAssignment, &[]).unwrap();
         let mut sim = Simulator::new(ir, None);
 
         sim.step(&Event::clock(VarId::SYNTHETIC));
@@ -24215,7 +24477,7 @@ fn inst_output_concat_wider_than_port() {
     for config in Config::all() {
         dbg!(&config);
 
-        let ir = analyze(code, &config);
+        let ir = analyze_top_inner(code, &config, "Top", Allowed::MismatchAssignment, &[]).unwrap();
         let mut sim = Simulator::new(ir, None);
 
         sim.step(&Event::clock(VarId::SYNTHETIC));
@@ -24247,7 +24509,7 @@ fn inst_output_concat_entirely_above_port() {
     for config in Config::all() {
         dbg!(&config);
 
-        let ir = analyze(code, &config);
+        let ir = analyze_top_inner(code, &config, "Top", Allowed::MismatchAssignment, &[]).unwrap();
         let mut sim = Simulator::new(ir, None);
 
         sim.step(&Event::clock(VarId::SYNTHETIC));
@@ -40460,6 +40722,107 @@ fn testbench_attribute_child_owns_tb_clock() {
                 result == TestResult::Pass,
                 pass,
                 "config: {config:?}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn package_type_widths_ignore_same_named_locals() {
+    // Every width below names a package constant that `Top` redeclares with a
+    // different value; the package's own constant is the one it means.
+    let code = r#"
+    package pkg {
+        const AW: u32 = 8;
+        const N : u32 = 4;
+        struct Ent {
+            addr: logic<AW>,
+        }
+        struct Arr {
+            a: logic<AW, N>,
+        }
+        struct Nest {
+            e: Ent,
+            x: logic<AW>,
+        }
+        enum Kind: logic<AW> {
+            A,
+            B,
+        }
+        type T = logic<AW>;
+        function f () -> logic<AW> {
+            return '1;
+        }
+    }
+
+    package gpkg::<W: u32> {
+        const GW: u32 = W + 1;
+        struct G {
+            g: logic<GW>,
+        }
+    }
+
+    module Top (
+        o_addr: output logic<32>,
+        o_ent : output logic<32>,
+        o_arr : output logic<32>,
+        o_nest: output logic<32>,
+        o_kind: output logic<32>,
+        o_t   : output logic<32>,
+        o_f   : output logic<32>,
+        o_g   : output logic<32>,
+        o_loc : output logic<32>,
+    ) {
+        const AW: u32 = 3;
+        const N : u32 = 2;
+        const GW: u32 = 1;
+        var e: pkg::Ent;
+        var a: pkg::Arr;
+        var n: pkg::Nest;
+        var k: pkg::Kind;
+        var t: pkg::T;
+        var g: gpkg::<5>::G;
+        var l: logic<AW>;
+        assign e.addr = 8'hff;
+        assign a      = 0;
+        assign n      = 0;
+        assign k      = pkg::Kind::A;
+        assign t      = 0;
+        assign g      = 0;
+        assign l      = 0;
+        assign o_addr = e.addr;
+        assign o_ent  = $bits(e);
+        assign o_arr  = $bits(a);
+        assign o_nest = $bits(n);
+        assign o_kind = $bits(k);
+        assign o_t    = $bits(t);
+        assign o_f    = pkg::f();
+        assign o_g    = $bits(g);
+        assign o_loc  = $bits(l);
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+
+        for (port, expected) in [
+            ("o_addr", 0xff),
+            ("o_ent", 8),
+            ("o_arr", 32),
+            ("o_nest", 16),
+            ("o_kind", 8),
+            ("o_t", 8),
+            ("o_f", 0xff),
+            ("o_g", 6),
+            ("o_loc", 3),
+        ] {
+            assert_eq!(
+                sim.get(port).unwrap(),
+                Value::new(expected, 32, false),
+                "{port}"
             );
         }
     }

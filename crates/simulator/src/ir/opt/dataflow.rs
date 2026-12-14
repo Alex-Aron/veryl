@@ -472,8 +472,7 @@ fn disjoint_bits<'a>(
         }
     }
     let (read, written) = (in_span(&r.bits), in_span(&w));
-    // Elements a runtime index can never reach are not read at all.
-    if read.is_empty() && r.unreached.iter().any(in_this) {
+    if read.is_empty() && r.unread.iter().any(in_this) {
         return true;
     }
     // Nothing found in the span means the walk could not place the access.
@@ -488,8 +487,9 @@ fn disjoint_bits<'a>(
 struct Reads {
     /// `(variable, lo, hi)` relative to each variable.
     bits: Vec<(VarOffset, usize, usize)>,
-    /// Array elements a runtime index can never select.
-    unreached: Vec<VarOffset>,
+    /// Variables named but never read: array elements a runtime index can
+    /// never select, and the ones a truncation drops whole.
+    unread: Vec<VarOffset>,
 }
 
 /// An inclusive `[lo, hi]` range of unsigned values.
@@ -664,13 +664,42 @@ fn expr_read_bits(e: &ProtoExpression, out: &mut Reads) -> bool {
                     out.bits
                         .push((off, 0, element_native_bytes.max(&1) * 8 - 1));
                 } else {
-                    out.unreached.push(off);
+                    out.unread.push(off);
                 }
             }
             expr_read_bits(index_expr, out)
                 && dynamic_select
                     .as_ref()
                     .is_none_or(|d| expr_read_bits(&d.index_expr, out))
+        }
+        // A truncation reads only the bits it keeps, as the comb sort counts
+        // it; counting more would decline an order the sort chose by it.
+        ProtoExpression::Resize { x, width, .. } if *width > 0 && *width < x.width() => {
+            let mut kept = Vec::new();
+            let mut named = Reads::default();
+            if !expr_read_bits(x, &mut named) {
+                return false;
+            }
+            if x.gather_reads_in_window(width - 1, 0, &mut kept)
+                && kept.iter().all(|(_, range)| range.is_some())
+            {
+                out.unread.extend(
+                    named
+                        .bits
+                        .iter()
+                        .map(|&(o, ..)| o)
+                        .filter(|o| kept.iter().all(|(k, _)| k != o)),
+                );
+                out.unread.extend(named.unread);
+                out.bits.extend(
+                    kept.into_iter()
+                        .filter_map(|(o, range)| range.map(|(hi, lo)| (o, lo, hi))),
+                );
+            } else {
+                out.bits.extend(named.bits);
+                out.unread.extend(named.unread);
+            }
+            true
         }
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             expr_read_bits(x, out)
@@ -1413,22 +1442,38 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
 
     // Topological order.  Among the ready components, one sharing the last
     // one's signature goes next, so co-active components sit together for
-    // the bundling below; otherwise the first in statement order.
+    // the bundling below; otherwise the first in statement order.  Template
+    // class calls wait until nothing else is ready: calls with nothing
+    // between them that marks one of them run as one batch.
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
     type Ready = BinaryHeap<Reverse<(u32, u32)>>;
+    let mut c_call = vec![false; nc];
+    for (i, s) in stmts.iter().enumerate() {
+        if hier_instance(s).is_some() {
+            c_call[comp[i] as usize] = true;
+        }
+    }
     let mut any: Ready = BinaryHeap::new();
+    let mut calls: Ready = BinaryHeap::new();
     let mut by_sig: HashMap<u64, Ready> = HashMap::default();
     let mut done = vec![false; nc];
-    for c in 0..nc {
-        if indeg[c] == 0 {
-            sig[c] = signature(c, &sig);
-            any.push(Reverse((cfirst[c], c as u32)));
-            by_sig
-                .entry(sig[c])
-                .or_default()
-                .push(Reverse((cfirst[c], c as u32)));
+    let make_ready = |c: usize,
+                      sig: &mut [u64],
+                      any: &mut Ready,
+                      calls: &mut Ready,
+                      by_sig: &mut HashMap<u64, Ready>| {
+        sig[c] = signature(c, sig);
+        let entry = Reverse((cfirst[c], c as u32));
+        if c_call[c] {
+            calls.push(entry);
+        } else {
+            any.push(entry);
+            by_sig.entry(sig[c]).or_default().push(entry);
         }
+    };
+    for (c, _) in indeg.iter().enumerate().filter(|(_, d)| **d == 0) {
+        make_ready(c, &mut sig, &mut any, &mut calls, &mut by_sig);
     }
     let pop_live = |h: &mut Ready, done: &[bool]| -> Option<u32> {
         while let Some(Reverse((_, c))) = h.pop() {
@@ -1444,7 +1489,8 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
         let next = last
             .and_then(|s| by_sig.get_mut(&s))
             .and_then(|h| pop_live(h, &done))
-            .or_else(|| pop_live(&mut any, &done));
+            .or_else(|| pop_live(&mut any, &done))
+            .or_else(|| pop_live(&mut calls, &done));
         let Some(c) = next else { break };
         done[c as usize] = true;
         topo.push(c);
@@ -1453,12 +1499,7 @@ pub fn plan(stmts: &[ProtoStatement], inputs: &OwnerInputs) -> Option<DataflowPl
             let vu = v as usize;
             indeg[vu] -= 1;
             if indeg[vu] == 0 {
-                sig[vu] = signature(vu, &sig);
-                any.push(Reverse((cfirst[vu], v)));
-                by_sig
-                    .entry(sig[vu])
-                    .or_default()
-                    .push(Reverse((cfirst[vu], v)));
+                make_ready(vu, &mut sig, &mut any, &mut calls, &mut by_sig);
             }
         }
     }
@@ -1873,7 +1914,7 @@ pub fn cache_get(key: u128) -> Result<std::sync::Arc<DataflowRt>, Option<CacheCl
 }
 
 /// Forget every settle `cache_put` kept, so the next build compiles again.
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn cache_clear() {
     if let Ok(mut c) = CACHE.lock() {
         *c = None;
