@@ -144,12 +144,12 @@ impl EvaluatedInfo {
         );
     }
 
-    fn get(&self, instance: Option<TokenId>, token: TokenId) -> Option<&EvaluatedDecl> {
+    pub(crate) fn get(&self, instance: Option<TokenId>, token: TokenId) -> Option<&EvaluatedDecl> {
         self.declarations.get(&(instance, token))
     }
 }
 
-fn evaluate_symbol_fallback(symbol: &Symbol) -> Option<EvaluatedDecl> {
+pub(crate) fn evaluate_symbol_fallback(symbol: &Symbol) -> Option<EvaluatedDecl> {
     let mut ctx = Context::default();
     ctx.push_namespace(symbol.namespace.clone());
 
@@ -1063,7 +1063,7 @@ fn format_delimited_group(
     }
 }
 
-fn stringify_expr(expr: &Expression) -> String {
+pub(crate) fn stringify_expr(expr: &Expression) -> String {
     let mut stringifier = Stringifier::new();
     stringifier.expression(expr);
     stringifier.as_str().trim().to_string()
@@ -1097,7 +1097,7 @@ fn format_generic_bound(bound: &GenericBoundKind) -> String {
     }
 }
 
-fn format_veryl_type(ty: &VerylType) -> String {
+pub(crate) fn format_veryl_type(ty: &VerylType) -> String {
     let mut text = String::new();
     for m in &ty.modifier {
         text.push_str(&m.to_string());
@@ -1131,7 +1131,7 @@ fn inline_clock_domain(cd: &ClockDomain) -> String {
     }
 }
 
-fn format_clock_domain(cd: &ClockDomain) -> Option<String> {
+pub(crate) fn format_clock_domain(cd: &ClockDomain) -> Option<String> {
     match cd {
         ClockDomain::Explicit(id) => {
             symbol_table::get_rc(*id).map(|s| format!("'{}", s.token.text))
@@ -1151,7 +1151,7 @@ fn format_bits_label(n: usize) -> String {
     }
 }
 
-fn format_width_detail(ir_type: &ir::Type) -> Option<String> {
+pub(crate) fn format_width_detail(ir_type: &ir::Type) -> Option<String> {
     if !ir_type.kind.is_bit_sized() {
         return None;
     }
@@ -1171,7 +1171,7 @@ fn format_width_detail(ir_type: &ir::Type) -> Option<String> {
     }
 }
 
-fn format_ir_value(val: &Value) -> Option<String> {
+pub(crate) fn format_ir_value(val: &Value) -> Option<String> {
     if val.is_xz() {
         return None;
     }

@@ -4,7 +4,7 @@ use ropey::Rope;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use tower_lsp_server::ls_types::{
-    Position, SemanticToken, SemanticTokenModifier, SemanticTokenType,
+    Position, Range, SemanticToken, SemanticTokenModifier, SemanticTokenType,
 };
 use veryl_analyzer::symbol::SymbolKind as VerylSymbolKind;
 use veryl_analyzer::symbol::{GenericBoundKind, SymbolId, TypeKind};
@@ -298,7 +298,7 @@ fn push_semantic_token(
     *previous = start;
 }
 
-fn encode_with_cursor(tokens: Vec<RawToken>) -> Vec<SemanticToken> {
+fn encode_with_cursor_in_range(tokens: Vec<RawToken>, filter: Option<Range>) -> Vec<SemanticToken> {
     let mut data = Vec::with_capacity(tokens.len());
     let mut sources: HashMap<TokenSource, SourceCursor> = HashMap::new();
     let mut previous = Position::default();
@@ -325,6 +325,16 @@ fn encode_with_cursor(tokens: Vec<RawToken>) -> Vec<SemanticToken> {
             continue;
         }
         cursor.pos = end_pos;
+        previous_end = end;
+
+        if let Some(range) = filter {
+            if start >= range.end {
+                break;
+            }
+            if end_position <= range.start {
+                continue;
+            }
+        }
 
         push_semantic_token(
             &mut data,
@@ -334,9 +344,12 @@ fn encode_with_cursor(tokens: Vec<RawToken>) -> Vec<SemanticToken> {
             kind,
             modifiers,
         );
-        previous_end = end;
     }
     data
+}
+
+fn encode_with_cursor(tokens: Vec<RawToken>) -> Vec<SemanticToken> {
+    encode_with_cursor_in_range(tokens, None)
 }
 
 fn encode_with_rope(tokens: Vec<RawToken>) -> Vec<SemanticToken> {
@@ -377,6 +390,17 @@ pub fn collect_semantic_tokens(
 ) -> Vec<SemanticToken> {
     let tokens = collect_raw_tokens(path, refreshed_references, syntax);
     encode_with_cursor(tokens)
+}
+
+/// Collects LSP semantic tokens intersecting `range` for `path`.
+pub fn collect_semantic_tokens_range(
+    path: PathId,
+    refreshed_references: Option<&[(SymbolId, Token)]>,
+    syntax: Option<&Veryl>,
+    range: Range,
+) -> Vec<SemanticToken> {
+    let tokens = collect_raw_tokens(path, refreshed_references, syntax);
+    encode_with_cursor_in_range(tokens, Some(range))
 }
 
 /// Reference baseline encoder backed by `Rope` + `byte_position` for parity tests and benchmarks.

@@ -19,6 +19,19 @@ pub enum ParserError {
     UserError(#[from] anyhow::Error),
 }
 
+impl ParserError {
+    /// Returns the starting UTF-8 byte offset of the primary diagnostic span, if known.
+    pub fn byte_offset(&self) -> Option<usize> {
+        match self {
+            ParserError::SyntaxError(err) => Some(err.error_location.offset()),
+            other => other
+                .labels()
+                .and_then(|mut l| l.next())
+                .map(|l| l.offset()),
+        }
+    }
+}
+
 #[derive(Error, Diagnostic, Debug)]
 #[diagnostic(code(ParserError::SyntaxError))]
 pub struct SyntaxError {

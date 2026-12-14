@@ -17,7 +17,7 @@ pub mod veryl_token;
 pub mod veryl_walker;
 pub use finder::{Finder, InstConnection, InstConnectionKind, StructMemberTarget};
 pub use parol_runtime::ParolError;
-pub use parser::Parser;
+pub use parser::{Parser, TolerantParseOutput};
 pub use parser_error::ParserError;
 pub use stringifier::Stringifier;
 pub use token_collector::TokenCollector;
