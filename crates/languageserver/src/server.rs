@@ -57,7 +57,7 @@ use veryl_analyzer::symbol_table::{self, Import, PendingWatermark};
 use veryl_analyzer::{Analyzer, AnalyzerError, Context, component_manifest_table, fragment_cache};
 use veryl_formatter::Formatter;
 use veryl_metadata::{ComponentManifest, Metadata, MetadataError};
-use veryl_parser::resource_table::{self, PathId};
+use veryl_parser::resource_table::{self, PathId, StrId};
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait::Veryl;
 use veryl_parser::veryl_token::{Token, TokenSource, is_anonymous_text};
@@ -429,13 +429,15 @@ pub struct Server {
 }
 
 struct DocumentInputs {
+    project: StrId,
     imports: Vec<Import>,
     candidates: Vec<ReferenceCandidate>,
 }
 
 impl DocumentInputs {
-    fn capture(imports: PendingWatermark, candidates: usize) -> Self {
+    fn capture(project: &str, imports: PendingWatermark, candidates: usize) -> Self {
         Self {
+            project: project.into(),
             imports: symbol_table::export_imports_since(imports),
             candidates: reference_table::export_candidates_since(candidates),
         }
@@ -2048,12 +2050,22 @@ impl Server {
         if self.document_map.contains_key(&src) {
             return;
         }
+        let track_references = path.prj == metadata.project.name;
+        let path_id = resource_table::get_path_id(&src);
+        // A workspace project can also be a local dependency of another project.
+        // Both parsing and cache restore drop the old token scopes. Reuse the
+        // indexed file so its saved reference candidates keep their scopes.
+        if !track_references
+            && let Some(inputs) = path_id.and_then(|id| self.document_inputs.get(&id))
+            && inputs.project == path.prj.as_str().into()
+        {
+            return;
+        }
         let Ok(text) = std::fs::read_to_string(&src) else {
             return;
         };
-        let track_references = path.prj == metadata.project.name;
         if track_references
-            && let Some(id) = resource_table::get_path_id(&src)
+            && let Some(id) = path_id
             && let Some(document) = self.document_inputs.remove(&id)
         {
             symbol_table::remove_imports(&document.imports);
@@ -2070,7 +2082,7 @@ impl Server {
             if track_references {
                 let id = resource_table::get_path_id(&src).unwrap();
                 self.document_inputs
-                    .insert(id, DocumentInputs::capture(imports, candidates));
+                    .insert(id, DocumentInputs::capture(&path.prj, imports, candidates));
             }
             return;
         }
@@ -2112,7 +2124,7 @@ impl Server {
         if project == metadata.project.name {
             let id = resource_table::get_path_id(path).unwrap();
             self.document_inputs
-                .insert(id, DocumentInputs::capture(imports, candidates));
+                .insert(id, DocumentInputs::capture(project, imports, candidates));
         }
         Some(errors.is_empty())
     }
@@ -2331,8 +2343,10 @@ impl Server {
                             let symbol_ids = first_symbol..peek_symbol_id() + 1;
                             let mut errors = pass1_errors.clone();
                             if let Some(path_id) = path_id {
-                                self.document_inputs
-                                    .insert(path_id, DocumentInputs::capture(imports, candidates));
+                                self.document_inputs.insert(
+                                    path_id,
+                                    DocumentInputs::capture(prj, imports, candidates),
+                                );
                             }
                             errors.append(&mut self.refresh_project_symbols());
                             errors.append(&mut analyzer.analyze_pass2(

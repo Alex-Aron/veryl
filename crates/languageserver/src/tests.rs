@@ -1581,6 +1581,82 @@ async fn change_and_wait_for_refresh(server: &mut TestServer, uri: &Url, text: &
 
 #[tokio::test]
 #[ntest::timeout(10000)]
+async fn hover_survives_indexing_a_second_project_with_a_shared_dependency() {
+    let (project, _) = editor_project();
+    // Match the canonical paths used when resolving local dependencies.
+    let root = project.path().canonicalize().unwrap();
+    let uri = Url::from_file_path(root.join("test.veryl")).unwrap();
+    let source = "pub package Types { const WIDTH: u32 = 8; }";
+    std::fs::write(root.join("test.veryl"), source).unwrap();
+    // This unopened file contributes references to the first project's index.
+    let sibling = root.join("sibling.veryl");
+    std::fs::write(
+        &sibling,
+        "module Sibling { let _x: logic<Types::WIDTH> = 0; }",
+    )
+    .unwrap();
+    let bench = root.join("bench");
+    std::fs::create_dir(&bench).unwrap();
+    std::fs::write(
+        bench.join("Veryl.toml"),
+        r#"[project]
+name = "bench"
+version = "0.1.0"
+[build]
+exclude_std = true
+incremental = false
+[dependencies]
+completion_test = { path = ".." }
+"#,
+    )
+    .unwrap();
+    let bench_uri = Url::from_file_path(bench.join("bench.veryl")).unwrap();
+    let bench_source = "module Bench { let _y: logic<completion_test::Types::WIDTH> = 0; }";
+    let mut server = hover_test_server().await;
+    server
+        .send_request(build_did_open_at(uri.clone(), source))
+        .await;
+    wait_for_refresh(&mut server).await;
+    let first = request_hover(&mut server, &uri, 2, source, "WIDTH", 0)
+        .await
+        .unwrap();
+
+    server
+        .send_request(build_did_open_at(bench_uri.clone(), bench_source))
+        .await;
+    wait_for_refresh(&mut server).await;
+    let other = request_hover(&mut server, &bench_uri, 3, bench_source, "_y", 0)
+        .await
+        .unwrap();
+    assert!(hover_markdown(&other).contains("Width: 8 bits"));
+    let again = request_hover(&mut server, &uri, 4, source, "WIDTH", 0)
+        .await
+        .unwrap();
+    assert_eq!(hover_markdown(&first), hover_markdown(&again));
+
+    let references = lsp_request(
+        &mut server,
+        5,
+        "textDocument/references",
+        json!({
+            "textDocument": {"uri": uri},
+            "position": find_utf16_position(source, "WIDTH", 0),
+            "context": {"includeDeclaration": false}
+        }),
+    )
+    .await;
+    let sibling_uri = Url::from_file_path(sibling).unwrap();
+    assert!(
+        references
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["uri"] == json!(sibling_uri))
+    );
+}
+
+#[tokio::test]
+#[ntest::timeout(10000)]
 async fn hover_refreshes_dependent_width_after_package_edit() {
     let (project, top) = editor_project();
     let file = project.path().join("types.veryl");
