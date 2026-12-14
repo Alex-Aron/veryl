@@ -1,38 +1,38 @@
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::server::{
-    Capability, MsgFromServer, MsgToServer, Server, ServerConfigItem, semantic_legend,
-};
-use async_channel::{Receiver, Sender, unbounded};
+use crate::server::{Capability, MsgToServer, Server, ServerConfigItem, semantic_legend};
+use async_channel::{Sender, unbounded};
 use serde_json::Value;
+use tokio::sync::oneshot;
 use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::Uri as Url;
+use tower_lsp_server::ls_types::request::{
+    GotoDeclarationParams, GotoDeclarationResponse, GotoImplementationParams,
+    GotoImplementationResponse, GotoTypeDefinitionParams, GotoTypeDefinitionResponse,
+};
 use tower_lsp_server::ls_types::*;
 use tower_lsp_server::{Client, LanguageServer};
 
-const COMPLETION_TRIGGER: &[&str] = &["<", ">", "=", "!", "."];
+const COMPLETION_TRIGGER: &[&str] = &["<", ">", "=", "!", ".", ":"];
 
 #[derive(Debug)]
 pub struct Backend {
     client: Client,
-    rcv: Receiver<MsgFromServer>,
     snd: Sender<MsgToServer>,
     register_file_watcher: AtomicBool,
 }
 
 impl Backend {
     pub fn new(client: Client) -> Self {
-        let (tx_from, rx_from) = unbounded();
         let (tx_to, rx_to) = unbounded();
-        let mut server = Server::new(client.clone(), rx_to, tx_from);
+        let mut server = Server::new(client.clone(), rx_to);
 
         let builder = std::thread::Builder::new().stack_size(16 * 1024 * 1024);
         let _ = builder.spawn(move || server.serve());
 
         Self {
             client,
-            rcv: rx_from,
             snd: tx_to,
             register_file_watcher: AtomicBool::new(false),
         }
@@ -44,8 +44,10 @@ impl Backend {
         }
     }
 
-    async fn recv(&self) -> Option<MsgFromServer> {
-        match self.rcv.recv().await {
+    async fn request<T>(&self, build: impl FnOnce(oneshot::Sender<T>) -> MsgToServer) -> Option<T> {
+        let (tx, rx) = oneshot::channel();
+        self.send(build(tx)).await;
+        match rx.await {
             Ok(x) => Some(x),
             Err(x) => {
                 self.client.log_message(MessageType::ERROR, x).await;
@@ -74,7 +76,7 @@ impl LanguageServer for Backend {
                 text_document_sync: Some(TextDocumentSyncCapability::Options(
                     TextDocumentSyncOptions {
                         open_close: Some(true),
-                        change: Some(TextDocumentSyncKind::FULL),
+                        change: Some(TextDocumentSyncKind::INCREMENTAL),
                         ..Default::default()
                     },
                 )),
@@ -110,9 +112,52 @@ impl LanguageServer for Backend {
                         }),
                     }),
                 }),
+                declaration_provider: Some(DeclarationCapability::Simple(true)),
                 definition_provider: Some(OneOf::Left(true)),
+                type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
+                implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
+                document_highlight_provider: Some(OneOf::Left(true)),
+                document_symbol_provider: Some(OneOf::Left(true)),
                 document_formatting_provider: Some(OneOf::Left(true)),
-                workspace_symbol_provider: Some(OneOf::Left(true)),
+                document_range_formatting_provider: Some(OneOf::Left(true)),
+                code_action_provider: Some(CodeActionProviderCapability::Options(
+                    CodeActionOptions {
+                        code_action_kinds: Some(vec![
+                            CodeActionKind::QUICKFIX,
+                            CodeActionKind::REFACTOR,
+                        ]),
+                        ..Default::default()
+                    },
+                )),
+                signature_help_provider: Some(SignatureHelpOptions {
+                    trigger_characters: Some(vec!["(".into(), ",".into()]),
+                    retrigger_characters: Some(vec![",".into(), ":".into()]),
+                    work_done_progress_options: WorkDoneProgressOptions::default(),
+                }),
+                rename_provider: Some(OneOf::Right(RenameOptions {
+                    prepare_provider: Some(true),
+                    work_done_progress_options: WorkDoneProgressOptions::default(),
+                })),
+                folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
+                selection_range_provider: Some(SelectionRangeProviderCapability::Simple(true)),
+                document_link_provider: Some(DocumentLinkOptions {
+                    resolve_provider: Some(false),
+                    work_done_progress_options: WorkDoneProgressOptions::default(),
+                }),
+                inlay_hint_provider: Some(OneOf::Right(InlayHintServerCapabilities::Options(
+                    InlayHintOptions {
+                        work_done_progress_options: WorkDoneProgressOptions::default(),
+                        resolve_provider: Some(true),
+                    },
+                ))),
+                call_hierarchy_provider: Some(CallHierarchyServerCapability::Simple(true)),
+                code_lens_provider: Some(CodeLensOptions {
+                    resolve_provider: Some(true),
+                }),
+                workspace_symbol_provider: Some(OneOf::Right(WorkspaceSymbolOptions {
+                    resolve_provider: Some(true),
+                    work_done_progress_options: WorkDoneProgressOptions::default(),
+                })),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 references_provider: Some(OneOf::Left(true)),
                 semantic_tokens_provider: Some(
@@ -125,13 +170,13 @@ impl LanguageServer for Backend {
                                 token_types: semantic_legend::get_token_types(),
                                 token_modifiers: semantic_legend::get_token_modifiers(),
                             },
-                            range: Some(false),
+                            range: Some(true),
                             full: Some(SemanticTokensFullOptions::Delta { delta: Some(false) }),
                         },
                     ),
                 ),
                 completion_provider: Some(CompletionOptions {
-                    resolve_provider: Some(false),
+                    resolve_provider: Some(true),
                     trigger_characters: Some(
                         COMPLETION_TRIGGER.iter().map(|x| x.to_string()).collect(),
                     ),
@@ -155,10 +200,20 @@ impl LanguageServer for Backend {
             .await;
         if self.register_file_watcher.load(Ordering::Relaxed) {
             let options = DidChangeWatchedFilesRegistrationOptions {
-                watchers: vec![FileSystemWatcher {
-                    glob_pattern: GlobPattern::String("**/*.veryl".into()),
-                    kind: None,
-                }],
+                watchers: vec![
+                    FileSystemWatcher {
+                        glob_pattern: GlobPattern::String("**/*.veryl".into()),
+                        kind: None,
+                    },
+                    FileSystemWatcher {
+                        glob_pattern: GlobPattern::String("**/Veryl.toml".into()),
+                        kind: None,
+                    },
+                    FileSystemWatcher {
+                        glob_pattern: GlobPattern::String("**/Veryl.lock".into()),
+                        kind: None,
+                    },
+                ],
             };
             let _ = self
                 .client
@@ -181,17 +236,21 @@ impl LanguageServer for Backend {
         self.send(MsgToServer::DidOpen { url, text, version }).await;
     }
 
-    async fn did_change(&self, mut params: DidChangeTextDocumentParams) {
+    async fn did_change(&self, params: DidChangeTextDocumentParams) {
         self.client
             .log_message(MessageType::INFO, "did_change")
             .await;
 
         let url = params.text_document.uri;
-        let text = std::mem::take(&mut params.content_changes[0].text);
+        let changes = params.content_changes;
         let version = params.text_document.version;
 
-        self.send(MsgToServer::DidChange { url, text, version })
-            .await;
+        self.send(MsgToServer::DidChange {
+            url,
+            changes,
+            version,
+        })
+        .await;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
@@ -208,6 +267,14 @@ impl LanguageServer for Backend {
             .map(|change| change.uri)
             .collect();
         self.send(MsgToServer::DiskSourcesChanged(urls)).await;
+    }
+
+    async fn did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
+        self.send(MsgToServer::DidChangeWorkspaceFolders {
+            added: params.event.added,
+            removed: params.event.removed,
+        })
+        .await;
     }
 
     async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
@@ -249,21 +316,45 @@ impl LanguageServer for Backend {
         let column = params.text_document_position.position.character as usize + 1;
         let context = params.context;
 
-        self.send(MsgToServer::Completion {
-            url,
-            line,
-            column,
-            context,
-        })
-        .await;
+        Ok(self
+            .request(|reply| MsgToServer::Completion {
+                url,
+                line,
+                column,
+                context,
+                reply,
+            })
+            .await
+            .flatten())
+    }
 
-        // Dispose unexpected messages
-        while let Some(x) = self.recv().await {
-            if let MsgFromServer::Completion(x) = x {
-                return Ok(x);
-            }
-        }
-        Ok(None)
+    async fn completion_resolve(&self, params: CompletionItem) -> Result<CompletionItem> {
+        Ok(self
+            .request(|reply| MsgToServer::CompletionResolve {
+                item: Box::new(params.clone()),
+                reply,
+            })
+            .await
+            .unwrap_or(params))
+    }
+
+    async fn goto_declaration(
+        &self,
+        params: GotoDeclarationParams,
+    ) -> Result<Option<GotoDeclarationResponse>> {
+        let url = params.text_document_position_params.text_document.uri;
+        let line = params.text_document_position_params.position.line as usize + 1;
+        let column = params.text_document_position_params.position.character as usize + 1;
+
+        Ok(self
+            .request(|reply| MsgToServer::GotoDeclaration {
+                url,
+                line,
+                column,
+                reply,
+            })
+            .await
+            .flatten())
     }
 
     async fn goto_definition(
@@ -274,20 +365,84 @@ impl LanguageServer for Backend {
         let line = params.text_document_position_params.position.line as usize + 1;
         let column = params.text_document_position_params.position.character as usize + 1;
 
-        self.send(MsgToServer::GotoDefinition { url, line, column })
-            .await;
+        Ok(self
+            .request(|reply| MsgToServer::GotoDefinition {
+                url,
+                line,
+                column,
+                reply,
+            })
+            .await
+            .flatten())
+    }
 
-        // Dispose unexpected messages
-        while let Some(x) = self.recv().await {
-            if let MsgFromServer::GotoDefinition(x) = x {
-                if let Some(x) = x {
-                    return Ok(Some(GotoDefinitionResponse::Scalar(x)));
-                } else {
-                    return Ok(None);
-                }
-            }
-        }
-        Ok(None)
+    async fn goto_type_definition(
+        &self,
+        params: GotoTypeDefinitionParams,
+    ) -> Result<Option<GotoTypeDefinitionResponse>> {
+        let url = params.text_document_position_params.text_document.uri;
+        let line = params.text_document_position_params.position.line as usize + 1;
+        let column = params.text_document_position_params.position.character as usize + 1;
+
+        Ok(self
+            .request(|reply| MsgToServer::GotoTypeDefinition {
+                url,
+                line,
+                column,
+                reply,
+            })
+            .await
+            .flatten())
+    }
+
+    async fn goto_implementation(
+        &self,
+        params: GotoImplementationParams,
+    ) -> Result<Option<GotoImplementationResponse>> {
+        let url = params.text_document_position_params.text_document.uri;
+        let line = params.text_document_position_params.position.line as usize + 1;
+        let column = params.text_document_position_params.position.character as usize + 1;
+
+        Ok(self
+            .request(|reply| MsgToServer::GotoImplementation {
+                url,
+                line,
+                column,
+                reply,
+            })
+            .await
+            .flatten())
+    }
+
+    async fn document_symbol(
+        &self,
+        params: DocumentSymbolParams,
+    ) -> Result<Option<DocumentSymbolResponse>> {
+        let url = params.text_document.uri;
+
+        Ok(self
+            .request(|reply| MsgToServer::DocumentSymbol { url, reply })
+            .await
+            .flatten())
+    }
+
+    async fn document_highlight(
+        &self,
+        params: DocumentHighlightParams,
+    ) -> Result<Option<Vec<DocumentHighlight>>> {
+        let url = params.text_document_position_params.text_document.uri;
+        let line = params.text_document_position_params.position.line as usize + 1;
+        let column = params.text_document_position_params.position.character as usize + 1;
+
+        Ok(self
+            .request(|reply| MsgToServer::DocumentHighlight {
+                url,
+                line,
+                column,
+                reply,
+            })
+            .await
+            .flatten())
     }
 
     async fn symbol(
@@ -296,16 +451,20 @@ impl LanguageServer for Backend {
     ) -> Result<Option<WorkspaceSymbolResponse>> {
         let query = params.query;
 
-        self.send(MsgToServer::Symbol { query }).await;
+        Ok(self
+            .request(|reply| MsgToServer::Symbol { query, reply })
+            .await
+            .flatten())
+    }
 
-        // Dispose unexpected messages
-        while let Some(x) = self.recv().await {
-            if let MsgFromServer::Symbol(x) = x {
-                let ret = WorkspaceSymbolResponse::Flat(x);
-                return Ok(Some(ret));
-            }
-        }
-        Ok(None)
+    async fn symbol_resolve(&self, params: WorkspaceSymbol) -> Result<WorkspaceSymbol> {
+        Ok(self
+            .request(|reply| MsgToServer::SymbolResolve {
+                symbol: params.clone(),
+                reply,
+            })
+            .await
+            .unwrap_or(params))
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
@@ -313,32 +472,32 @@ impl LanguageServer for Backend {
         let line = params.text_document_position_params.position.line as usize + 1;
         let column = params.text_document_position_params.position.character as usize + 1;
 
-        self.send(MsgToServer::Hover { url, line, column }).await;
-
-        // Dispose unexpected messages
-        while let Some(x) = self.recv().await {
-            if let MsgFromServer::Hover(x) = x {
-                return Ok(x);
-            }
-        }
-        Ok(None)
+        Ok(self
+            .request(|reply| MsgToServer::Hover {
+                url,
+                line,
+                column,
+                reply,
+            })
+            .await
+            .flatten())
     }
 
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
         let url = params.text_document_position.text_document.uri;
         let line = params.text_document_position.position.line as usize + 1;
         let column = params.text_document_position.position.character as usize + 1;
+        let include_declaration = params.context.include_declaration;
 
-        self.send(MsgToServer::References { url, line, column })
-            .await;
-
-        // Dispose unexpected messages
-        while let Some(x) = self.recv().await {
-            if let MsgFromServer::References(x) = x {
-                return Ok(Some(x));
-            }
-        }
-        Ok(None)
+        Ok(self
+            .request(|reply| MsgToServer::References {
+                url,
+                line,
+                column,
+                include_declaration,
+                reply,
+            })
+            .await)
     }
 
     async fn semantic_tokens_full(
@@ -347,29 +506,235 @@ impl LanguageServer for Backend {
     ) -> Result<Option<SemanticTokensResult>> {
         let url = params.text_document.uri;
 
-        self.send(MsgToServer::SemanticTokens { url }).await;
+        Ok(self
+            .request(|reply| MsgToServer::SemanticTokens { url, reply })
+            .await
+            .flatten())
+    }
 
-        // Dispose unexpected messages
-        while let Some(x) = self.recv().await {
-            if let MsgFromServer::SemanticTokens(x) = x {
-                return Ok(x);
-            }
-        }
-        Ok(None)
+    async fn semantic_tokens_range(
+        &self,
+        params: SemanticTokensRangeParams,
+    ) -> Result<Option<SemanticTokensRangeResult>> {
+        let url = params.text_document.uri;
+        let range = params.range;
+
+        Ok(self
+            .request(|reply| MsgToServer::SemanticTokensRange { url, range, reply })
+            .await
+            .flatten())
     }
 
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
         let url = params.text_document.uri;
 
-        self.send(MsgToServer::Formatting { url }).await;
+        Ok(self
+            .request(|reply| MsgToServer::Formatting { url, reply })
+            .await
+            .flatten())
+    }
 
-        // Dispose unexpected messages
-        while let Some(x) = self.recv().await {
-            if let MsgFromServer::Formatting(x) = x {
-                return Ok(x);
-            }
+    async fn range_formatting(
+        &self,
+        params: DocumentRangeFormattingParams,
+    ) -> Result<Option<Vec<TextEdit>>> {
+        let url = params.text_document.uri;
+        let range = params.range;
+
+        Ok(self
+            .request(|reply| MsgToServer::RangeFormatting { url, range, reply })
+            .await
+            .flatten())
+    }
+
+    async fn prepare_rename(
+        &self,
+        params: TextDocumentPositionParams,
+    ) -> Result<Option<PrepareRenameResponse>> {
+        let url = params.text_document.uri;
+        let line = params.position.line as usize + 1;
+        let column = params.position.character as usize + 1;
+
+        Ok(self
+            .request(|reply| MsgToServer::PrepareRename {
+                url,
+                line,
+                column,
+                reply,
+            })
+            .await
+            .flatten())
+    }
+
+    async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
+        let url = params.text_document_position.text_document.uri;
+        let line = params.text_document_position.position.line as usize + 1;
+        let column = params.text_document_position.position.character as usize + 1;
+        let new_name = params.new_name;
+
+        match self
+            .request(|reply| MsgToServer::Rename {
+                url,
+                line,
+                column,
+                new_name,
+                reply,
+            })
+            .await
+        {
+            Some(Ok(edit)) => Ok(edit),
+            Some(Err(msg)) => Err(tower_lsp_server::jsonrpc::Error::invalid_params(msg)),
+            None => Ok(None),
         }
-        Ok(None)
+    }
+
+    async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
+        let url = params.text_document.uri;
+        let range = params.range;
+        let diagnostics = params.context.diagnostics;
+
+        Ok(self
+            .request(|reply| MsgToServer::CodeAction {
+                url,
+                range,
+                diagnostics,
+                reply,
+            })
+            .await
+            .flatten())
+    }
+
+    async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
+        let url = params.text_document_position_params.text_document.uri;
+        let position = params.text_document_position_params.position;
+
+        Ok(self
+            .request(|reply| MsgToServer::SignatureHelp {
+                url,
+                position,
+                reply,
+            })
+            .await
+            .flatten())
+    }
+
+    async fn folding_range(&self, params: FoldingRangeParams) -> Result<Option<Vec<FoldingRange>>> {
+        let url = params.text_document.uri;
+
+        Ok(self
+            .request(|reply| MsgToServer::FoldingRange { url, reply })
+            .await
+            .flatten())
+    }
+
+    async fn selection_range(
+        &self,
+        params: SelectionRangeParams,
+    ) -> Result<Option<Vec<SelectionRange>>> {
+        let url = params.text_document.uri;
+        let positions = params.positions;
+
+        Ok(self
+            .request(|reply| MsgToServer::SelectionRange {
+                url,
+                positions,
+                reply,
+            })
+            .await
+            .flatten())
+    }
+
+    async fn document_link(&self, params: DocumentLinkParams) -> Result<Option<Vec<DocumentLink>>> {
+        let url = params.text_document.uri;
+
+        Ok(self
+            .request(|reply| MsgToServer::DocumentLink { url, reply })
+            .await
+            .flatten())
+    }
+
+    async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
+        let url = params.text_document.uri;
+        let range = params.range;
+
+        Ok(self
+            .request(|reply| MsgToServer::InlayHint { url, range, reply })
+            .await
+            .flatten())
+    }
+
+    async fn inlay_hint_resolve(&self, params: InlayHint) -> Result<InlayHint> {
+        Ok(self
+            .request(|reply| MsgToServer::InlayHintResolve {
+                hint: params.clone(),
+                reply,
+            })
+            .await
+            .unwrap_or(params))
+    }
+
+    async fn prepare_call_hierarchy(
+        &self,
+        params: CallHierarchyPrepareParams,
+    ) -> Result<Option<Vec<CallHierarchyItem>>> {
+        let url = params.text_document_position_params.text_document.uri;
+        let line = params.text_document_position_params.position.line as usize + 1;
+        let column = params.text_document_position_params.position.character as usize + 1;
+
+        Ok(self
+            .request(|reply| MsgToServer::PrepareCallHierarchy {
+                url,
+                line,
+                column,
+                reply,
+            })
+            .await
+            .flatten())
+    }
+
+    async fn incoming_calls(
+        &self,
+        params: CallHierarchyIncomingCallsParams,
+    ) -> Result<Option<Vec<CallHierarchyIncomingCall>>> {
+        Ok(self
+            .request(|reply| MsgToServer::IncomingCalls {
+                item: params.item,
+                reply,
+            })
+            .await
+            .flatten())
+    }
+
+    async fn outgoing_calls(
+        &self,
+        params: CallHierarchyOutgoingCallsParams,
+    ) -> Result<Option<Vec<CallHierarchyOutgoingCall>>> {
+        Ok(self
+            .request(|reply| MsgToServer::OutgoingCalls {
+                item: params.item,
+                reply,
+            })
+            .await
+            .flatten())
+    }
+
+    async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
+        let url = params.text_document.uri;
+
+        Ok(self
+            .request(|reply| MsgToServer::CodeLens { url, reply })
+            .await
+            .flatten())
+    }
+
+    async fn code_lens_resolve(&self, params: CodeLens) -> Result<CodeLens> {
+        Ok(self
+            .request(|reply| MsgToServer::CodeLensResolve {
+                lens: params.clone(),
+                reply,
+            })
+            .await
+            .unwrap_or(params))
     }
 
     async fn shutdown(&self) -> Result<()> {

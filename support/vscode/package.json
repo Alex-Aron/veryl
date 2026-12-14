@@ -32,6 +32,17 @@
   ],
   "main": "./out/extension.js",
   "contributes": {
+    "configurationDefaults": {
+      "[veryl]": {
+        "editor.semanticHighlighting.enabled": true,
+        "editor.quickSuggestions": {
+          "other": "on",
+          "comments": "off",
+          "strings": "off"
+        },
+        "editor.tabCompletion": "on"
+      }
+    },
     "commands": [
       {
         "command": "veryl-vscode.restartServer",
@@ -116,6 +127,21 @@
           ".veryl"
         ],
         "configuration": "./language-configuration.json"
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "veryl",
+        "scopes": {
+          "parameter": ["variable.parameter.veryl"],
+          "interface": ["entity.name.type.interface.veryl"],
+          "namespace": ["entity.name.type.namespace.veryl"],
+          "typeParameter": ["entity.name.type.parameter.veryl"],
+          "variable.readonly": [
+            "constant.other.veryl",
+            "variable.other.constant.veryl"
+          ]
+        }
       }
     ],
     "grammars": [

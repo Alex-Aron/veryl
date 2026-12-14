@@ -6,6 +6,15 @@
 	],
 	"patterns": [
 		{
+			"include": "#embeds"
+		},
+		{
+			"include": "#attributes"
+		},
+		{
+			"include": "#instantiations"
+		},
+		{
 			"include": "#declarations"
 		},
 		{
@@ -18,6 +27,9 @@
 			"include": "#keywords"
 		},
 		{
+			"include": "#widths"
+		},
+		{
 			"include": "#storages"
 		},
 		{
@@ -28,6 +40,9 @@
 		},
 		{
 			"include": "#numbers"
+		},
+		{
+			"include": "#clock-domains"
 		},
 		{
 			"include": "#operators"
@@ -104,6 +119,11 @@
 		"declarations": {
 			"patterns": [
 				{
+					"comment": "A generic value parameter can appear alone in a hover signature.",
+					"name": "constant.other.veryl",
+					"match": "\\A(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*(?=[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*:[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*(?:[piu](?:8|16|32|64)|f32|f64|bbool|lbool|string)\\b[ \t]*(?:=|$))"
+				},
+				{
 					"begin": "(?<![a-zA-Z0-9_$])module(?![a-zA-Z0-9_$])",
 					"beginCaptures": {
 						"0": {
@@ -113,7 +133,7 @@
 					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
 					"endCaptures": {
 						"1": {
-							"name": "entity.name.type.module.veryl"
+								"name": "entity.name.type.module.veryl"
 						}
 					},
 					"patterns": [
@@ -132,7 +152,7 @@
 					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
 					"endCaptures": {
 						"1": {
-							"name": "entity.name.type.interface.veryl"
+								"name": "entity.name.type.interface.veryl"
 						}
 					},
 					"patterns": [
@@ -151,7 +171,7 @@
 					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
 					"endCaptures": {
 						"1": {
-							"name": "entity.name.type.namespace.veryl"
+								"name": "entity.name.type.namespace.veryl"
 						}
 					},
 					"patterns": [
@@ -170,7 +190,7 @@
 					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
 					"endCaptures": {
 						"1": {
-							"name": "entity.name.function.veryl"
+								"name": "entity.name.function.veryl"
 						}
 					},
 					"patterns": [
@@ -189,7 +209,26 @@
 					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
 					"endCaptures": {
 						"1": {
-							"name": "entity.name.type.struct.veryl"
+								"name": "entity.name.type.struct.veryl"
+						}
+					},
+					"patterns": [
+						{
+							"include": "#comments"
+						}
+					]
+				},
+				{
+					"begin": "(?<![a-zA-Z0-9_$])union(?![a-zA-Z0-9_$])",
+					"beginCaptures": {
+						"0": {
+							"name": "keyword.other.veryl"
+						}
+					},
+					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
+					"endCaptures": {
+						"1": {
+								"name": "entity.name.type.union.veryl"
 						}
 					},
 					"patterns": [
@@ -208,12 +247,332 @@
 					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
 					"endCaptures": {
 						"1": {
-							"name": "entity.name.type.enum.veryl"
+								"name": "entity.name.type.enum.veryl"
 						}
 					},
 					"patterns": [
 						{
 							"include": "#comments"
+						}
+					]
+				},
+				{
+					"begin": "(?<![a-zA-Z0-9_$])type(?![a-zA-Z0-9_$])",
+					"beginCaptures": {
+						"0": {
+							"name": "keyword.other.veryl"
+						}
+					},
+					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
+					"endCaptures": {
+						"1": {
+								"name": "entity.name.type.veryl"
+						}
+					},
+					"patterns": [
+						{
+							"include": "#comments"
+						}
+					]
+				},
+				{
+					"begin": "(?<![a-zA-Z0-9_$])modport(?![a-zA-Z0-9_$])",
+					"beginCaptures": {
+						"0": {
+							"name": "keyword.other.veryl"
+						}
+					},
+					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
+					"endCaptures": {
+						"1": {
+								"name": "entity.name.type.interface.modport.veryl"
+						}
+					},
+					"patterns": [
+						{
+							"include": "#comments"
+						}
+					]
+				},
+				{
+					"begin": "(?<![a-zA-Z0-9_$])param(?![a-zA-Z0-9_$])",
+					"beginCaptures": {
+						"0": {
+							"name": "keyword.other.veryl"
+						}
+					},
+					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)(?=[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*:[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*type(?![a-zA-Z0-9_$]))|((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
+					"endCaptures": {
+						"1": {
+							"name": "entity.name.type.veryl"
+						},
+						"2": {
+								"name": "constant.other.veryl"
+						}
+					},
+					"patterns": [
+						{
+							"include": "#comments"
+						}
+					]
+				},
+				{
+					"begin": "(?<![a-zA-Z0-9_$])const(?![a-zA-Z0-9_$])",
+					"beginCaptures": {
+						"0": {
+							"name": "keyword.other.veryl"
+						}
+					},
+					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)(?=[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*:[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*type(?![a-zA-Z0-9_$]))|((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
+					"endCaptures": {
+						"1": {
+							"name": "entity.name.type.veryl"
+						},
+						"2": {
+								"name": "constant.other.veryl"
+						}
+					},
+					"patterns": [
+						{
+							"include": "#comments"
+						}
+					]
+				},
+				{
+					"begin": "(?<![a-zA-Z0-9_$])gen(?![a-zA-Z0-9_$])",
+					"beginCaptures": {
+						"0": {
+							"name": "keyword.other.veryl"
+						}
+					},
+					"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)(?=[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*:[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*type(?![a-zA-Z0-9_$]))|((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
+					"endCaptures": {
+						"1": {
+							"name": "entity.name.type.veryl"
+						},
+						"2": {
+								"name": "constant.other.veryl"
+						}
+					},
+					"patterns": [
+						{
+							"include": "#comments"
+						}
+					]
+				}
+			]
+		},
+		"instantiations": {
+			"patterns": [
+				{
+					"begin": "(?<![a-zA-Z0-9_$])inst(?![a-zA-Z0-9_$])",
+					"beginCaptures": {
+						"0": {
+							"name": "keyword.other.veryl"
+						}
+					},
+					"end": "(?=[;#()\\[{},>])|(?<![a-zA-Z0-9_$])(?=(?:pub|module|interface|package|function|struct|union|enum|type|gen|modport|const|param|assign|var|let|inst|bind|embed)\\b)",
+					"patterns": [
+						{
+							"include": "#comments"
+						},
+						{
+							"include": "#instance-name"
+						}
+					]
+				},
+				{
+					"begin": "(?<![a-zA-Z0-9_$])bind(?![a-zA-Z0-9_$])",
+					"beginCaptures": {
+						"0": {
+							"name": "keyword.other.veryl"
+						}
+					},
+					"end": "(?=[;#()\\[{},>])|(?<![a-zA-Z0-9_$])(?=(?:pub|module|interface|package|function|struct|union|enum|type|gen|modport|const|param|assign|var|let|inst|bind|embed)\\b)",
+					"patterns": [
+						{
+							"include": "#comments"
+						},
+						{
+							"begin": "<-",
+							"beginCaptures": {
+								"0": {
+									"name": "keyword.operator.veryl"
+								}
+							},
+							"end": "(?=[;#()\\[{},>])|(?<![a-zA-Z0-9_$])(?=(?:pub|module|interface|package|function|struct|union|enum|type|gen|modport|const|param|assign|var|let|inst|bind|embed)\\b)",
+							"patterns": [
+								{
+									"include": "#comments"
+								},
+								{
+									"include": "#instance-name"
+								}
+							]
+						},
+						{
+							"include": "#generics"
+						},
+						{
+							"include": "#operators"
+						},
+						{
+							"include": "#identifiers"
+						}
+					]
+				}
+			]
+		},
+		"instance-name": {
+			"begin": "(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*",
+			"beginCaptures": {
+				"0": {
+					"name": "variable.other.identifier.veryl"
+				}
+			},
+			"end": "(?=[;#()\\[{},>])|(?<![a-zA-Z0-9_$])(?=(?:pub|module|interface|package|function|struct|union|enum|type|gen|modport|const|param|assign|var|let|inst|bind|embed)\\b)",
+			"patterns": [
+				{
+					"include": "#comments"
+				},
+				{
+					"begin": ":(?!:)",
+					"end": "(?=[;#()\\[{},>])|(?<![a-zA-Z0-9_$])(?=(?:pub|module|interface|package|function|struct|union|enum|type|gen|modport|const|param|assign|var|let|inst|bind|embed)\\b)",
+					"patterns": [
+						{
+							"include": "#comments"
+						},
+						{
+							"include": "#clock-domains"
+						},
+						{
+							"include": "#generics"
+						},
+						{
+							"name": "variable.other.identifier.veryl",
+							"match": "(?:r#|\\$)?[a-zA-Z_][a-zA-Z0-9_$]*(?=[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*(?:::<(?<arguments>(?:[^<>\\n]|<\\g<arguments>>)*)>)?[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*::(?!<))"
+						},
+						{
+							"name": "variable.other.identifier.veryl",
+							"match": "(?:r#|\\$)?[a-zA-Z_][a-zA-Z0-9_$]*(?=[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*::<)(?![ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*::<(?<arguments>(?:[^<>\\n]|<\\g<arguments>>)*)>)"
+						},
+						{
+							"include": "#operators"
+						},
+						{
+							"name": "entity.name.type.module.veryl",
+							"match": "(?:r#|\\$)?[a-zA-Z_][a-zA-Z0-9_$]*"
+						}
+					]
+				}
+			]
+		},
+		"clock-domains": {
+			"begin": "'(?=[a-zA-Z_ \\t]|\\n|/)",
+			"beginCaptures": {
+				"0": {
+					"name": "punctuation.definition.clock-domain.veryl"
+				}
+			},
+			"end": "((?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*)|(?=\\S)(?!//|/\\*)",
+			"endCaptures": {
+				"1": {
+					"name": "constant.language.clock-domain.veryl"
+				}
+			},
+			"patterns": [
+				{
+					"include": "#comments"
+				}
+			]
+		},
+		"attributes": {
+			"name": "meta.attribute.veryl",
+			"begin": "#\\[",
+			"beginCaptures": {
+				"0": {
+					"name": "punctuation.definition.attribute.begin.veryl"
+				}
+			},
+			"end": "(\\])|(?=[;{}])",
+			"endCaptures": {
+				"1": {
+					"name": "punctuation.definition.attribute.end.veryl"
+				}
+			},
+			"patterns": [
+				{
+					"include": "#comments"
+				},
+				{
+					"include": "#strings"
+				},
+				{
+					"name": "entity.other.attribute-name.veryl",
+					"match": "(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*(?=[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*(?:\\(|\\]))"
+				},
+				{
+					"include": "#identifiers"
+				}
+			]
+		},
+		"embeds": {
+			"begin": "(?<![a-zA-Z0-9_$])embed(?![a-zA-Z0-9_$])",
+			"beginCaptures": {
+				"0": {
+					"name": "keyword.other.veryl"
+				}
+			},
+			"end": "(?<=\\}\\}\\})|(?=[;}])",
+			"patterns": [
+				{
+					"include": "#comments"
+				},
+				{
+					"contentName": "meta.embedded.block.veryl",
+					"begin": "[{]{3}",
+					"end": "[}]{3}",
+					"patterns": [
+						{
+							"include": "#embed-content"
+						}
+					]
+				},
+				{
+					"include": "#identifiers"
+				}
+			]
+		},
+		"embed-content": {
+			"patterns": [
+				{
+					"match": "\\\\[^{}]"
+				},
+				{
+					"name": "meta.interpolation.veryl",
+					"begin": "\\\\[{]",
+					"end": "\\\\[}]",
+					"patterns": [
+						{
+							"include": "#comments"
+						},
+						{
+							"include": "#generics"
+						},
+						{
+							"include": "#operators"
+						},
+						{
+							"include": "#identifiers"
+						}
+					]
+				},
+				{
+					"begin": "[{]",
+					"end": "[}]",
+					"patterns": [
+						{
+							"include": "#embed-content"
 						}
 					]
 				}
@@ -237,6 +596,30 @@
 				}
 			]
 		},
+		"widths": {
+			"begin": "(?<![a-zA-Z0-9_$])(logic|bit|clock(?:_posedge|_negedge)?|reset(?:_(?:async|sync)_(?:high|low))?)[ \t]*<(?![<=:])",
+			"beginCaptures": {
+				"1": {
+					"name": "storage.type.veryl"
+				}
+			},
+			"end": ">|(?=[;{}])",
+			"patterns": [
+				{
+					"include": "#keywords"
+				},
+				{
+					"include": "#storages"
+				},
+				{
+					"name": "constant.other.veryl",
+					"match": "(?<![a-zA-Z0-9_$])(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*(?![a-zA-Z0-9_$]|[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*(?:::|\\())"
+				},
+				{
+					"include": "$self"
+				}
+			]
+		},
 		"generics": {
 			"begin": "(::)(<)",
 			"beginCaptures": {
@@ -254,6 +637,14 @@
 				}
 			},
 			"patterns": [
+				{
+					"name": "keyword.other.veryl",
+					"match": "(?<![a-zA-Z0-9_$])inst(?![a-zA-Z0-9_$])"
+				},
+				{
+					"name": "constant.other.veryl",
+					"match": "(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*(?=[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*:[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*(?:[piu](?:8|16|32|64)|f32|f64|bbool|lbool|string)\\b)"
+				},
 				{
 					"include": "$self"
 				}

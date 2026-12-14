@@ -622,3 +622,45 @@ fn block_comment_ends_at_first_close() {
     // A real division right after a block comment still lexes.
     success("assign o = a /* x *// b; /* y */");
 }
+
+#[test]
+fn parse_tolerant_recovers_multiple_errors_and_valid_modules() {
+    let code = concat!(
+        "module Broken1 {\n",
+        "    let x: logic = ;\n",
+        "    var ok1: logic;\n",
+        "}\n",
+        "module ValidMod {\n",
+        "    var ok2: logic;\n",
+        "}\n",
+        "module Broken2 {\n",
+        "    var incomplete:\n",
+        "    var ok3: logic;\n",
+        "}\n",
+    );
+    let out = Parser::parse_tolerant(code, &"tolerant.veryl");
+    assert!(
+        out.errors.len() >= 2,
+        "expected multiple syntax errors, got {}",
+        out.errors.len()
+    );
+    let parser = out.parser.expect("expected recovered AST");
+    assert_eq!(parser.veryl.veryl_list.len(), 3);
+}
+
+#[test]
+fn parse_tolerant_keeps_exact_text_in_text_table() {
+    use crate::resource_table;
+    use crate::text_table;
+    use std::path::PathBuf;
+
+    let code = "module M {\n    let broken: logic = ;\n    var after: logic;\n}\n";
+    let out = Parser::parse_tolerant(code, &"preserve.veryl");
+    assert_eq!(out.errors.len(), 1);
+    assert!(out.parser.is_some());
+
+    let path_id = resource_table::get_path_id(PathBuf::from("preserve.veryl")).unwrap();
+    let stored = text_table::get(text_table::get_current_text()).unwrap();
+    assert_eq!(stored.path, path_id);
+    assert_eq!(stored.text, code);
+}
