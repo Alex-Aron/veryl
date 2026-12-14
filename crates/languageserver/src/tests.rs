@@ -691,7 +691,7 @@ fn build_did_open_at(uri: Url, text: &str) -> Request {
         .finish()
 }
 
-fn completion_project() -> (tempfile::TempDir, Url) {
+fn editor_project() -> (tempfile::TempDir, Url) {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(
         project.path().join("Veryl.toml"),
@@ -728,7 +728,7 @@ fn build_completion(
 #[tokio::test]
 #[ntest::timeout(60000)]
 async fn completion_tb_component_method() {
-    let (_project, uri) = completion_project();
+    let (_project, uri) = editor_project();
     let mut server = TestServer::new(Backend::new);
 
     let req = build_initialize(1);
@@ -772,7 +772,7 @@ async fn completion_tb_component_method() {
 #[tokio::test]
 #[ntest::timeout(60000)]
 async fn completion_in_unparsable_document() {
-    let (_project, uri) = completion_project();
+    let (_project, uri) = editor_project();
     let mut server = TestServer::new(Backend::new);
 
     let req = build_initialize(1);
@@ -808,7 +808,7 @@ async fn completion_in_unparsable_document() {
 #[tokio::test]
 #[ntest::timeout(60000)]
 async fn completion_keeps_local_signals_while_typing() {
-    let (_project, uri) = completion_project();
+    let (_project, uri) = editor_project();
     let mut server = TestServer::new(Backend::new);
     server.send_request(build_initialize(1)).await;
     assert!(server.recv_response().await.is_ok());
@@ -1494,4 +1494,119 @@ module Top #(
     // Keyword returns no hover cleanly.
     let h_kw = request_hover(&mut server, &uri, id(), source, "pub package Types", 0).await;
     assert!(h_kw.is_none(), "expected None for keyword, got {h_kw:?}");
+}
+
+async fn hover_test_server() -> TestServer {
+    let mut server = TestServer::new(Backend::new);
+    server.send_request(
+        Request::build("initialize")
+            .params(json!({"capabilities": {"workspace": {"semanticTokens": {"refreshSupport": true}}}}))
+            .id(1).finish()
+    ).await;
+    server.recv_response_skipping().await;
+    server.send_request(build_initialized()).await;
+    server
+}
+
+async fn change_and_wait_for_refresh(server: &mut TestServer, uri: &Url, text: &str) {
+    server
+        .send_request(
+            Request::build("textDocument/didChange")
+                .params(json!({
+                    "textDocument": {"uri": uri, "version": 1},
+                    "contentChanges": [{"text": text}]
+                }))
+                .finish(),
+        )
+        .await;
+    wait_for_refresh(server).await;
+}
+
+#[tokio::test]
+#[ntest::timeout(10000)]
+async fn hover_refreshes_dependent_width_after_package_edit() {
+    let (project, top) = editor_project();
+    let file = project.path().join("types.veryl");
+    let package = Url::from_file_path(&file).unwrap();
+    let initial = "package Types { const WIDTH: u32 = 8; }";
+    std::fs::write(&file, initial).unwrap();
+    let source = "module Top {
+    let _data: logic<Types::WIDTH> = 0;
+    const DOUBLE: u32 = Types::WIDTH * 2;
+}";
+    let mut server = hover_test_server().await;
+    server
+        .send_request(build_did_open_at(package.clone(), initial))
+        .await;
+    wait_for_refresh(&mut server).await;
+    server
+        .send_request(build_did_open_at(top.clone(), source))
+        .await;
+    wait_for_refresh(&mut server).await;
+    let before = request_hover(&mut server, &top, 2, source, "_data", 0)
+        .await
+        .unwrap();
+    assert!(hover_markdown(&before).contains("Width: 8 bits"));
+    change_and_wait_for_refresh(
+        &mut server,
+        &package,
+        "package Types { const WIDTH: u32 = 16; }",
+    )
+    .await;
+    let after = request_hover(&mut server, &top, 3, source, "_data", 0)
+        .await
+        .unwrap();
+    let markdown = hover_markdown(&after);
+    assert!(markdown.contains("Width: 16 bits"), "{markdown}");
+    let constant = request_hover(&mut server, &top, 4, source, "DOUBLE", 0)
+        .await
+        .unwrap();
+    let markdown = hover_markdown(&constant);
+    assert!(markdown.contains("Value: `32 (0x20)`"), "{markdown}");
+
+    // Discard the unsaved package edit and reload its original value from disk.
+    server
+        .send_request(
+            Request::build("textDocument/didClose")
+                .params(json!({"textDocument": {"uri": package}}))
+                .finish(),
+        )
+        .await;
+    wait_for_refresh(&mut server).await;
+    let restored = request_hover(&mut server, &top, 5, source, "_data", 0)
+        .await
+        .unwrap();
+    let markdown = hover_markdown(&restored);
+    assert!(markdown.contains("Width: 8 bits"), "{markdown}");
+}
+
+#[tokio::test]
+#[ntest::timeout(10000)]
+async fn hover_distinguishes_instance_overrides_from_declaration_defaults() {
+    let (_project, uri) = editor_project();
+    let source = "module Child #(param WIDTH: u32 = 8) (data: input logic<WIDTH>) {}
+module Top (inp: input logic<16>, data: input logic<32>) {
+    inst first: Child #(WIDTH: 16) (data: inp);
+    inst second: Child #(WIDTH: 32) (data);
+}";
+    let mut server = hover_test_server().await;
+    server
+        .send_request(build_did_open_at(uri.clone(), source))
+        .await;
+    wait_for_refresh(&mut server).await;
+    for (id, needle, expected) in [
+        (2, "data: inp);", "Width: 16 bits"),
+        (3, "WIDTH: 16", "Value: `16 (0x10)`"),
+        (4, "data);", "Width: 32 bits"),
+        (5, "WIDTH: 32", "Value: `32 (0x20)`"),
+        (6, "data: input logic<WIDTH>", "Width: 8 bits"),
+        (7, "WIDTH: u32", "Value: `8`"),
+    ] {
+        let hover = request_hover(&mut server, &uri, id, source, needle, 0)
+            .await
+            .unwrap();
+        let markdown = hover_markdown(&hover);
+        let callee = markdown.split("**Local Argument**").next().unwrap();
+        assert!(callee.contains(expected), "{needle}: {markdown}");
+    }
 }

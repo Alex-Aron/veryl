@@ -1,6 +1,6 @@
 use crate::coordinates::byte_range;
 use ropey::Rope;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use tower_lsp_server::ls_types::{Documentation, Hover, HoverContents, MarkupContent, MarkupKind};
 use veryl_analyzer::attribute::EnumEncodingItem;
@@ -35,25 +35,45 @@ pub(crate) struct EvaluatedDecl {
 /// Per-document snapshot of IR-evaluated declaration types and constant values.
 #[derive(Debug, Default)]
 pub(crate) struct EvaluatedInfo {
-    by_token: HashMap<TokenId, EvaluatedDecl>,
-    ambiguous_types: HashSet<TokenId>,
-    ambiguous_values: HashSet<TokenId>,
+    // The same declaration may have different widths and values at each use.
+    // None denotes the declaration itself, evaluated with its defaults.
+    declarations: HashMap<(Option<TokenId>, TokenId), EvaluatedDecl>,
 }
 
 impl EvaluatedInfo {
     /// Collect evaluated declaration info from `ir` and `resolved_type_table` for `path_id`.
     pub(crate) fn capture(path_id: PathId, ir: &ir::Ir) -> Self {
         let mut info = Self::default();
+        // A specialized body can be shared by many instances. Scan its internal
+        // variables only once, retaining just the externally visible members.
+        let mut members = HashMap::new();
         for component in &ir.components {
             match component {
                 Component::Module(module) => {
                     for var in module.variables.values() {
-                        info.record_var(var);
+                        info.record_var(None, var);
+                    }
+                    for declaration in &module.declarations {
+                        if let ir::Declaration::Inst(inst) = declaration
+                            && let Component::Module(child) = inst.component.as_ref()
+                        {
+                            let ports_and_params =
+                                members.entry(&child.signature).or_insert_with(|| {
+                                    child
+                                        .variables
+                                        .values()
+                                        .filter(|var| var.kind.is_port() || var.kind.is_param())
+                                        .collect::<Vec<_>>()
+                                });
+                            for &var in ports_and_params.iter() {
+                                info.record_var(Some(inst.token.beg.id), var);
+                            }
+                        }
                     }
                 }
                 Component::Interface(interface) => {
                     for var in interface.variables.values() {
-                        info.record_var(var);
+                        info.record_var(None, var);
                     }
                 }
                 Component::SystemVerilog(_) => {}
@@ -62,20 +82,14 @@ impl EvaluatedInfo {
 
         // Capture inferred declaration types (e.g. `let x: _ = ...`) in packages,
         // functions, or uninstantiated generic blocks that IR lowering skipped.
-        for symbol in symbol_table::get_all() {
-            let TokenSource::File { path, .. } = symbol.token.source else {
-                continue;
-            };
-            if path != path_id {
+        for symbol in symbol_table::get_filtered(|s| s.token.source == path_id) {
+            let key = (None, symbol.token.id);
+            if info.declarations.contains_key(&key) {
                 continue;
             }
-            let token_id = symbol.token.id;
-            if info.ambiguous_types.contains(&token_id) || info.by_token.contains_key(&token_id) {
-                continue;
-            }
-            if let Some(ir_type) = resolved_type_table::get(&token_id) {
-                info.by_token.insert(
-                    token_id,
+            if let Some(ir_type) = resolved_type_table::get(&symbol.token.id) {
+                info.declarations.insert(
+                    key,
                     EvaluatedDecl {
                         ir_type: Some(ir_type),
                         value: None,
@@ -88,13 +102,13 @@ impl EvaluatedInfo {
         info
     }
 
-    fn record_var(&mut self, var: &ir::Variable) {
+    fn record_var(&mut self, instance: Option<TokenId>, var: &ir::Variable) {
         // Flattened interface/modport members reuse the port's declaration token
         // with a dotted path; only record the declaration itself.
         if var.path.0.last() != Some(&var.token.beg.text) {
             return;
         }
-        let token_id = var.token.beg.id;
+        let key = (instance, var.token.beg.id);
         let scalar_value = if matches!(var.kind, VarKind::Param | VarKind::Const)
             && var.r#type.array.is_empty()
             && var.value.len() == 1
@@ -107,14 +121,12 @@ impl EvaluatedInfo {
         };
 
         let is_let = matches!(var.kind, VarKind::Let);
-        if let Some(existing) = self.by_token.get_mut(&token_id) {
+        if let Some(existing) = self.declarations.get_mut(&key) {
             if existing.ir_type.as_ref() != Some(&var.r#type) {
                 existing.ir_type = None;
-                self.ambiguous_types.insert(token_id);
             }
             if existing.value != scalar_value {
                 existing.value = None;
-                self.ambiguous_values.insert(token_id);
             }
             if existing.is_let != Some(is_let) {
                 existing.is_let = None;
@@ -122,22 +134,18 @@ impl EvaluatedInfo {
             return;
         }
 
-        let ir_type = (!self.ambiguous_types.contains(&token_id)).then(|| var.r#type.clone());
-        let value = (!self.ambiguous_values.contains(&token_id))
-            .then_some(scalar_value)
-            .flatten();
-        self.by_token.insert(
-            token_id,
+        self.declarations.insert(
+            key,
             EvaluatedDecl {
-                ir_type,
-                value,
+                ir_type: Some(var.r#type.clone()),
+                value: scalar_value,
                 is_let: Some(is_let),
             },
         );
     }
 
-    pub(crate) fn get(&self, token_id: TokenId) -> Option<&EvaluatedDecl> {
-        self.by_token.get(&token_id)
+    fn get(&self, instance: Option<TokenId>, token: TokenId) -> Option<&EvaluatedDecl> {
+        self.declarations.get(&(instance, token))
     }
 }
 
@@ -248,14 +256,14 @@ pub(crate) fn symbol_at_finder(
 }
 
 /// Build an LSP `Hover` for the symbol at `(line, column)` (1-based parser coords).
-pub(crate) fn hover_at(
+pub(crate) fn hover_at<'a>(
     current_path: Option<PathId>,
     rope: &Rope,
     parser: &Parser,
     line: usize,
     column: usize,
     file_references: Option<&[(SymbolId, Token)]>,
-    evaluated_info: &HashMap<PathId, EvaluatedInfo>,
+    evaluated_info: impl Fn(PathId) -> Option<&'a EvaluatedInfo>,
 ) -> Option<Hover> {
     let mut finder = Finder::new();
     finder.line = line as u32;
@@ -267,24 +275,26 @@ pub(crate) fn hover_at(
 
     let lookup_eval = |symbol: &Symbol| -> Option<EvaluatedDecl> {
         if let TokenSource::File { path, .. } = symbol.token.source
-            && let Some(decl) = evaluated_info
-                .get(&path)
-                .and_then(|info| info.get(symbol.token.id))
+            && let Some(decl) =
+                evaluated_info(path).and_then(|info| info.get(None, symbol.token.id))
         {
             return Some(decl.clone());
         }
-        current_path
-            .and_then(|path| evaluated_info.get(&path))
-            .and_then(|info| info.get(symbol.token.id))
-            .cloned()
-            .or_else(|| evaluate_symbol_fallback(symbol))
+        evaluate_symbol_fallback(symbol)
     };
 
-    let markdown = if let Some(conn) = &finder.inst_connection
-        && conn.is_shorthand
-    {
+    let markdown = if let Some(conn) = &finder.inst_connection {
         let callee = resolve_inst_member(conn, token, file_references);
-        let local = resolve_normal_symbol(&finder, file_references);
+        // A declaration's default is not the effective value at a connection.
+        // If lowering failed, keep the signature without guessing a width.
+        let connected = callee.as_ref().and_then(|symbol| {
+            evaluated_info(current_path?)?.get(Some(conn.inst_token.id), symbol.token.id)
+        });
+        let local = if conn.is_shorthand || callee.is_none() {
+            resolve_normal_symbol(&finder, file_references)
+        } else {
+            None
+        };
         match (callee, local) {
             (Some(callee_sym), Some(local_sym)) if callee_sym.id != local_sym.id => {
                 let role = match conn.kind {
@@ -294,14 +304,13 @@ pub(crate) fn hover_at(
                 format_shorthand_hover(
                     role,
                     &callee_sym,
-                    lookup_eval(&callee_sym).as_ref(),
+                    connected,
                     &local_sym,
                     lookup_eval(&local_sym).as_ref(),
                 )
             }
-            (Some(sym), _) | (None, Some(sym)) => {
-                render_symbol_markdown(&sym, lookup_eval(&sym).as_ref())
-            }
+            (Some(sym), _) => render_symbol_markdown(&sym, connected),
+            (None, Some(sym)) => render_symbol_markdown(&sym, lookup_eval(&sym).as_ref()),
             (None, None) => return None,
         }
     } else {
@@ -1331,12 +1340,12 @@ module Top (a: input logic<8>, b: input logic<16>, y0: output logic<8>, y1: outp
         assert!(errors.is_empty(), "{errors:?}");
 
         let path_id = resource_table::get_path_id(path).unwrap();
-        let mut evaluated = HashMap::new();
-        evaluated.insert(path_id, EvaluatedInfo::capture(path_id, &ir));
+        let info = EvaluatedInfo::capture(path_id, &ir);
+        let evaluated = |id| (id == path_id).then_some(&info);
         let rope = Rope::from_str(code);
 
         let (line, col) = utf16_pos(code, "DOUBLE: u32", 0);
-        let hover = hover_at(Some(path_id), &rope, &parser, line, col, None, &evaluated).unwrap();
+        let hover = hover_at(Some(path_id), &rope, &parser, line, col, None, evaluated).unwrap();
         let HoverContents::Markup(MarkupContent { kind, value }) = hover.contents else {
             panic!("expected markdown hover");
         };
@@ -1356,7 +1365,7 @@ module Top (a: input logic<8>, b: input logic<16>, y0: output logic<8>, y1: outp
             d_line,
             d_col,
             None,
-            &evaluated,
+            evaluated,
         )
         .unwrap();
         let HoverContents::Markup(MarkupContent { value: d_val, .. }) = d_hover.contents else {

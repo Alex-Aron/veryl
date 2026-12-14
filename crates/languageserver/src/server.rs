@@ -10,6 +10,7 @@ use dashmap::DashMap;
 use futures::executor::block_on;
 use ropey::Rope;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -151,13 +152,32 @@ impl ServerConfig {
     }
 }
 
+struct ParsedDocument {
+    parser: Parser,
+    analyzer: Analyzer,
+    evaluated: OnceCell<EvaluatedInfo>,
+}
+
+impl ParsedDocument {
+    fn evaluated(&self, path: PathId) -> &EvaluatedInfo {
+        self.evaluated.get_or_init(|| {
+            // Another file changed since this buffer was analyzed. Reuse its syntax
+            // and pass-one symbols without republishing diagnostics or references.
+            let mut ir = veryl_analyzer::ir::Ir::default();
+            self.analyzer
+                .analyze_pass2(&self.parser.veryl, &mut Context::default(), Some(&mut ir));
+            EvaluatedInfo::capture(path, &ir)
+        })
+    }
+}
+
 pub struct Server {
     client: Client,
     runtime: tokio::runtime::Handle,
     rcv: Receiver<MsgToServer>,
     snd: Sender<MsgFromServer>,
     document_map: DashMap<PathBuf, Rope>,
-    parser_map: DashMap<PathBuf, Parser>,
+    parsed_documents: HashMap<PathBuf, ParsedDocument>,
     completion_snapshots: HashMap<PathBuf, CompletionSnapshot>,
     metadata_map: DashMap<PathBuf, Metadata>,
     cache_dir: PathBuf,
@@ -172,7 +192,6 @@ pub struct Server {
     semantic_tokens_refresh: bool,
     document_inputs: BTreeMap<PathId, DocumentInputs>,
     references: ReferenceIndex,
-    evaluated_info: HashMap<PathId, EvaluatedInfo>,
     incremental: LsIncrementalMap,
 }
 
@@ -210,7 +229,7 @@ impl Server {
             rcv,
             snd,
             document_map: DashMap::new(),
-            parser_map: DashMap::new(),
+            parsed_documents: HashMap::new(),
             completion_snapshots: HashMap::new(),
             metadata_map: DashMap::new(),
             cache_dir: veryl_path::cache_path(),
@@ -225,7 +244,6 @@ impl Server {
             semantic_tokens_refresh: false,
             document_inputs: BTreeMap::new(),
             references: ReferenceIndex::default(),
-            evaluated_info: HashMap::new(),
             incremental: LsIncrementalMap::default(),
         }
     }
@@ -310,16 +328,14 @@ impl Server {
             return;
         }
 
-        self.apply_project_imports();
-        Analyzer::analyze_post_pass1();
+        self.refresh_project_symbols();
         let metadata = Arc::new(task.metadata);
         self.loaded_projects
             .insert(metadata.metadata_path.clone(), Arc::clone(&metadata));
         if self.background_tasks.is_empty() {
             let urls = std::mem::take(&mut self.pending_disk_updates);
             if self.reload_closed_files(urls) {
-                self.apply_project_imports();
-                Analyzer::analyze_post_pass1();
+                self.refresh_project_symbols();
             }
             for (url, version) in std::mem::take(&mut self.pending_diagnostics) {
                 let text = url.to_file_path().and_then(|path| {
@@ -366,7 +382,7 @@ impl Server {
         if self.document_map.remove(path.as_ref()).is_none() {
             return;
         }
-        self.parser_map.remove(path.as_ref());
+        self.parsed_documents.remove(path.as_ref());
         self.completion_snapshots.remove(path.as_ref());
         let path = path.into_owned();
         self.pending_diagnostics.remove(url);
@@ -566,7 +582,7 @@ impl Server {
                     vec![]
                 };
                 if let Some(path) = url.to_file_path()
-                    && !self.parser_map.contains_key(path.as_ref())
+                    && !self.parsed_documents.contains_key(path.as_ref())
                     && let Some(snapshot) = self.completion_snapshots.get(path.as_ref())
                     && let Some(text) = self.document_map.get(path.as_ref())
                 {
@@ -588,22 +604,22 @@ impl Server {
 
     fn completion_namespace(&self, url: &Url, line: usize, column: usize) -> Option<Namespace> {
         let path = url.to_file_path()?;
-        let parser = self.parser_map.get(path.as_ref())?;
+        let document = self.parsed_documents.get(path.as_ref())?;
         let mut finder = Finder::new();
         finder.line = line as u32;
         finder.column = column.saturating_sub(1).max(1) as u32;
-        finder.veryl(&parser.veryl);
+        finder.veryl(&document.parser.veryl);
         let (scope, context) = scope::token_scope(finder.token?.id)?;
         Some(scope::namespace(scope, &context))
     }
 
     fn symbol_at(&self, url: &Url, line: usize, column: usize) -> Option<Rc<Symbol>> {
         let path = url.to_file_path()?;
-        let parser = self.parser_map.get(path.as_ref())?;
+        let document = self.parsed_documents.get(path.as_ref())?;
         let mut finder = Finder::new();
         finder.line = line as u32;
         finder.column = self.source_column(url, line, column) as u32;
-        finder.veryl(&parser.veryl);
+        finder.veryl(&document.parser.veryl);
 
         let references =
             resource_table::get_path_id(path.to_path_buf()).and_then(|id| self.file_references(id));
@@ -683,18 +699,26 @@ impl Server {
     fn hover(&mut self, url: &Url, line: usize, column: usize) {
         let hover = url.to_file_path().and_then(|path| {
             let rope = self.document_map.get(path.as_ref())?;
-            let parser = self.parser_map.get(path.as_ref())?;
+            let document = self.parsed_documents.get(path.as_ref())?;
             let source_col = parser_column(&rope, line - 1, column - 1);
             let path_id = resource_table::get_path_id(path.to_path_buf());
             let references = path_id.and_then(|id| self.file_references(id));
             hover_at(
                 path_id,
                 &rope,
-                &parser,
+                &document.parser,
                 line,
                 source_col,
                 references.as_deref(),
-                &self.evaluated_info,
+                |id| {
+                    let source = if Some(id) == path_id {
+                        document
+                    } else {
+                        self.parsed_documents
+                            .get(&resource_table::get_path_value(id)?)?
+                    };
+                    Some(source.evaluated(id))
+                },
             )
         });
         self.snd.send_blocking(MsgFromServer::Hover(hover)).unwrap();
@@ -724,13 +748,13 @@ impl Server {
         let ret = url.to_file_path().and_then(|path| {
             let id = resource_table::get_path_id(path.to_path_buf())?;
             let references = self.file_references(id);
-            let parser = self.parser_map.get(path.as_ref());
+            let document = self.parsed_documents.get(path.as_ref());
             Some(SemanticTokensResult::Tokens(SemanticTokens {
                 result_id: None,
                 data: collect_semantic_tokens(
                     id,
                     references.as_deref(),
-                    parser.as_ref().map(|parser| &parser.veryl),
+                    document.map(|doc| &doc.parser.veryl),
                 ),
             }))
         });
@@ -770,10 +794,10 @@ impl Server {
             && let Some(rope) = self.document_map.get(path.as_ref())
         {
             let line = rope.len_lines() as u32;
-            if let Some(parser) = self.parser_map.get(path.as_ref()) {
+            if let Some(document) = self.parsed_documents.get(path.as_ref()) {
                 let mut formatter = Formatter::new(&metadata);
                 let raw_input: String = String::from(&*rope);
-                formatter.format(&parser.veryl, &raw_input);
+                formatter.format(&document.parser.veryl, &raw_input);
 
                 let text_edit = TextEdit {
                     range: Range::new(Position::new(0, 0), Position::new(line, u32::MAX)),
@@ -940,7 +964,13 @@ impl Server {
         Some(errors.is_empty())
     }
 
-    fn apply_project_imports(&self) {
+    fn refresh_project_symbols(&mut self) -> Vec<AnalyzerError> {
+        // Imports and constant expressions can depend transitively on any changed
+        // source, including files reloaded from disk. Rebuild other buffers lazily.
+        for document in self.parsed_documents.values_mut() {
+            document.evaluated.take();
+        }
+        veryl_analyzer::resolved_type_table::clear();
         symbol_table::apply_import(veryl_analyzer::post_pass1_scope::PostPass1Scope::All);
         let imports = self
             .document_inputs
@@ -948,11 +978,11 @@ impl Server {
             .flat_map(|document| &document.imports)
             .collect();
         symbol_table::reapply_imports(imports);
+        Analyzer::analyze_post_pass1()
     }
 
     fn update_project_after_disk_change(&mut self) {
-        self.apply_project_imports();
-        Analyzer::analyze_post_pass1();
+        self.refresh_project_symbols();
         self.reference_refresh_at = Some(Instant::now() + REFERENCE_REFRESH_DELAY);
     }
 
@@ -1051,18 +1081,14 @@ impl Server {
                                     ),
                                 );
                             }
-                            self.apply_project_imports();
-                            errors.append(&mut Analyzer::analyze_post_pass1());
+                            errors.append(&mut self.refresh_project_symbols());
                             errors.append(&mut analyzer.analyze_pass2(
                                 &x.veryl,
                                 &mut context,
                                 Some(&mut ir),
                             ));
                             errors.append(&mut Analyzer::analyze_post_pass2(&ir));
-                            if let Some(path_id) = path_id {
-                                self.evaluated_info
-                                    .insert(path_id, EvaluatedInfo::capture(path_id, &ir));
-                            }
+                            let evaluated = path_id.map(|id| EvaluatedInfo::capture(id, &ir));
                             let ret: Vec<_> = errors
                                 .drain(0..)
                                 .filter(|x| {
@@ -1091,13 +1117,19 @@ impl Server {
                                     to_diag(x, &rope)
                                 })
                                 .collect();
-                            self.parser_map.insert(path.to_path_buf(), x);
+                            self.parsed_documents.insert(
+                                path.to_path_buf(),
+                                ParsedDocument {
+                                    parser: x,
+                                    analyzer,
+                                    evaluated: OnceCell::from(evaluated.unwrap_or_default()),
+                                },
+                            );
                             ret
                         }
                         Err(x) => {
-                            self.parser_map.remove(path.as_ref());
-                            self.apply_project_imports();
-                            Analyzer::analyze_post_pass1();
+                            self.parsed_documents.remove(path.as_ref());
+                            self.refresh_project_symbols();
                             vec![to_diag(x.into(), &rope)]
                         }
                     };
@@ -1142,7 +1174,6 @@ impl Server {
 
     fn drop_document(&mut self, path: PathId, project: Option<&str>) {
         self.references.by_file.remove(&path);
-        self.evaluated_info.remove(&path);
         if let Some(document) = self.document_inputs.remove(&path) {
             symbol_table::remove_imports(&document.imports);
         }
