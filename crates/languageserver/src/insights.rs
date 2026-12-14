@@ -1,7 +1,7 @@
 use crate::coordinates::byte_range;
 use crate::hover::{
     EvaluatedDecl, EvaluatedInfo, evaluate_symbol_fallback, format_clock_domain, format_ir_value,
-    format_veryl_type, format_width_detail,
+    format_veryl_type, format_width_detail, width_markdown,
 };
 use crate::outline::walk_with_handler;
 use ropey::Rope;
@@ -544,7 +544,7 @@ pub(crate) fn resolve_inlay_hint(mut hint: InlayHint) -> InlayHint {
                 lines.push(format!("Inferred type: `{ty}`"));
             }
             if let Some(detail) = data.get("detail").and_then(|v| v.as_str()) {
-                lines.push(format!("Width: {detail}"));
+                lines.push(width_markdown(detail));
             }
             if let Some(val) = data.get("value").and_then(|v| v.as_str()) {
                 lines.push(format!("Value: `{val}`"));
@@ -555,7 +555,7 @@ pub(crate) fn resolve_inlay_hint(mut hint: InlayHint) -> InlayHint {
                 lines.push(format!("Evaluated constant: `{val}`"));
             }
             if let Some(detail) = data.get("detail").and_then(|v| v.as_str()) {
-                lines.push(format!("Width: {detail}"));
+                lines.push(width_markdown(detail));
             }
         }
         Some("parameter") => {

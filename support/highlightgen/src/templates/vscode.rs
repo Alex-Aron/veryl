@@ -5,6 +5,7 @@ use std::path::PathBuf;
 const TMPL: &str = r###"{{#*inline "identifier"}}(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*{{/inline~}}
 {{#*inline "scopedName"}}(?:r#|\\$)?[a-zA-Z_][a-zA-Z0-9_$]*{{/inline~}}
 {{#*inline "inlineGap"}}[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*{{/inline~}}
+{{#*inline "valueBound"}}{{> inlineGap}}:{{> inlineGap}}(?:[piu](?:8|16|32|64)|f32|f64|bbool|lbool|string)\\b{{/inline~}}
 {{#*inline "genericArguments"}}::<(?<arguments>(?:[^<>\\n]|<\\g<arguments>>)*)>{{/inline~}}
 {{#*inline "instanceEnd"}}(?=[;#()\\[{},>])|(?<![a-zA-Z0-9_$])(?=(?:pub|module|interface|package|function|struct|union|enum|type|gen|modport|const|param|assign|var|let|inst|bind|embed)\\b){{/inline~}}
 {{#*inline "declaration"}}
@@ -59,6 +60,9 @@ const TMPL: &str = r###"{{#*inline "identifier"}}(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*{
 		},
 		{
 			"include": "#keywords"
+		},
+		{
+			"include": "#widths"
 		},
 		{
 			"include": "#storages"
@@ -149,6 +153,11 @@ const TMPL: &str = r###"{{#*inline "identifier"}}(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*{
 		},
 		"declarations": {
 			"patterns": [
+				{
+					"comment": "A generic value parameter can appear alone in a hover signature.",
+					"name": "constant.other.veryl",
+					"match": "\\A{{> identifier}}(?={{> valueBound}}[ \t]*(?:=|$))"
+				},
 {{> declaration keyword="module" scope="entity.name.type.module"}},
 {{> declaration keyword="interface" scope="entity.name.type.interface"}},
 {{> declaration keyword="package" scope="entity.name.type.namespace"}},
@@ -398,6 +407,30 @@ const TMPL: &str = r###"{{#*inline "identifier"}}(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*{
 				}
 			]
 		},
+		"widths": {
+			"begin": "(?<![a-zA-Z0-9_$])(logic|bit|clock(?:_posedge|_negedge)?|reset(?:_(?:async|sync)_(?:high|low))?)[ \t]*<(?![<=:])",
+			"beginCaptures": {
+				"1": {
+					"name": "storage.type.veryl"
+				}
+			},
+			"end": ">|(?=[;{}])",
+			"patterns": [
+				{
+					"include": "#keywords"
+				},
+				{
+					"include": "#storages"
+				},
+				{
+					"name": "constant.other.veryl",
+					"match": "(?<![a-zA-Z0-9_$]){{> identifier}}(?![a-zA-Z0-9_$]|{{> inlineGap}}(?:::|\\())"
+				},
+				{
+					"include": "$self"
+				}
+			]
+		},
 		"generics": {
 			"begin": "(::)(<)",
 			"beginCaptures": {
@@ -418,6 +451,10 @@ const TMPL: &str = r###"{{#*inline "identifier"}}(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*{
 				{
 					"name": "keyword.other.veryl",
 					"match": "(?<![a-zA-Z0-9_$])inst(?![a-zA-Z0-9_$])"
+				},
+				{
+					"name": "constant.other.veryl",
+					"match": "{{> identifier}}(?={{> valueBound}})"
 				},
 				{
 					"include": "$self"

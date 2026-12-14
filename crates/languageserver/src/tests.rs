@@ -1357,7 +1357,7 @@ module Top #(
         .unwrap();
     let md_enum = hover_markdown(&h_enum);
     assert!(md_enum.contains("enum State: logic<2>"), "{md_enum}");
-    assert!(md_enum.contains("Width: 2 bits"), "{md_enum}");
+    assert!(md_enum.contains("Width: `2 bits`"), "{md_enum}");
 
     let h_member = request_hover(&mut server, &uri, id(), source, "Run;", 0)
         .await
@@ -1381,7 +1381,7 @@ module Top #(
         md_mask.contains("const MASK: logic<8> = 8'hff"),
         "{md_mask}"
     );
-    assert!(md_mask.contains("Width: 8 bits"), "{md_mask}");
+    assert!(md_mask.contains("Width: `8 bits`"), "{md_mask}");
     assert!(md_mask.contains("Value: `255 (0xff)`"), "{md_mask}");
 
     // Typedef Word.
@@ -1401,7 +1401,7 @@ module Top #(
         md_inferred.contains("let inferred: logic<8>"),
         "{md_inferred}"
     );
-    assert!(md_inferred.contains("Width: 8 bits"), "{md_inferred}");
+    assert!(md_inferred.contains("Width: `8 bits`"), "{md_inferred}");
 
     // Array variable with typedef element type.
     let h_arr = request_hover(&mut server, &uri, id(), source, "arr: Types::Word", 0)
@@ -1410,7 +1410,7 @@ module Top #(
     let md_arr = hover_markdown(&h_arr);
     assert!(md_arr.contains("var arr: Types::Word [4]"), "{md_arr}");
     assert!(
-        md_arr.contains("Width: 32 bits per element (128 bits total)"),
+        md_arr.contains("Width: `32 bits per element (128 bits total)`"),
         "{md_arr}"
     );
 
@@ -1628,7 +1628,7 @@ completion_test = { path = ".." }
     let other = request_hover(&mut server, &bench_uri, 3, bench_source, "_y", 0)
         .await
         .unwrap();
-    assert!(hover_markdown(&other).contains("Width: 8 bits"));
+    assert!(hover_markdown(&other).contains("Width: `8 bits`"));
     let again = request_hover(&mut server, &uri, 4, source, "WIDTH", 0)
         .await
         .unwrap();
@@ -1679,7 +1679,7 @@ async fn hover_refreshes_dependent_width_after_package_edit() {
     let before = request_hover(&mut server, &top, 2, source, "_data", 0)
         .await
         .unwrap();
-    assert!(hover_markdown(&before).contains("Width: 8 bits"));
+    assert!(hover_markdown(&before).contains("Width: `8 bits`"));
     change_and_wait_for_refresh(
         &mut server,
         &package,
@@ -1690,7 +1690,7 @@ async fn hover_refreshes_dependent_width_after_package_edit() {
         .await
         .unwrap();
     let markdown = hover_markdown(&after);
-    assert!(markdown.contains("Width: 16 bits"), "{markdown}");
+    assert!(markdown.contains("Width: `16 bits`"), "{markdown}");
     let constant = request_hover(&mut server, &top, 4, source, "DOUBLE", 0)
         .await
         .unwrap();
@@ -1710,7 +1710,7 @@ async fn hover_refreshes_dependent_width_after_package_edit() {
         .await
         .unwrap();
     let markdown = hover_markdown(&restored);
-    assert!(markdown.contains("Width: 8 bits"), "{markdown}");
+    assert!(markdown.contains("Width: `8 bits`"), "{markdown}");
 }
 
 #[tokio::test]
@@ -1728,11 +1728,11 @@ module Top (inp: input logic<16>, data: input logic<32>) {
         .await;
     wait_for_refresh(&mut server).await;
     for (id, needle, expected) in [
-        (2, "data: inp);", "Width: 16 bits"),
+        (2, "data: inp);", "Width: `16 bits`"),
         (3, "WIDTH: 16", "Value: `16 (0x10)`"),
-        (4, "data);", "Width: 32 bits"),
+        (4, "data);", "Width: `32 bits`"),
         (5, "WIDTH: 32", "Value: `32 (0x20)`"),
-        (6, "data: input logic<WIDTH>", "Width: 8 bits"),
+        (6, "data: input logic<WIDTH>", "Width: `8 bits`"),
         (7, "WIDTH: u32", "Value: `8`"),
     ] {
         let hover = request_hover(&mut server, &uri, id, source, needle, 0)
@@ -2448,11 +2448,24 @@ async fn inlay_hints_call_hierarchy_code_lens_ifdef_and_tolerant_parse() {
         &mut server,
         41,
         "inlayHint/resolve",
-        serde_json::to_value(&hints[0]).unwrap(),
+        serde_json::to_value(
+            hints
+                .iter()
+                .find(|h| h.data.as_ref().is_some_and(|d| d["kind"] == "value"))
+                .unwrap(),
+        )
+        .unwrap(),
     )
     .await;
     let resolved_hint: InlayHint = serde_json::from_value(resolved_hint).unwrap();
-    assert!(resolved_hint.tooltip.is_some());
+    let Some(InlayHintTooltip::MarkupContent(tooltip)) = resolved_hint.tooltip else {
+        panic!("expected a Markdown tooltip for the constant");
+    };
+    assert!(
+        tooltip.value.contains("Width: `32 bits`"),
+        "{}",
+        tooltip.value
+    );
 
     // CallHierarchy for module `Top` -> outgoing `Leaf` and function `helper` -> incoming `Top`.
     let top_pos = find_utf16_position(source, "Top (", 0);

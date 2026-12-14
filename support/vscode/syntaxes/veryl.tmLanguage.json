@@ -27,6 +27,9 @@
 			"include": "#keywords"
 		},
 		{
+			"include": "#widths"
+		},
+		{
 			"include": "#storages"
 		},
 		{
@@ -115,6 +118,11 @@
 		},
 		"declarations": {
 			"patterns": [
+				{
+					"comment": "A generic value parameter can appear alone in a hover signature.",
+					"name": "constant.other.veryl",
+					"match": "\\A(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*(?=[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*:[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*(?:[piu](?:8|16|32|64)|f32|f64|bbool|lbool|string)\\b[ \t]*(?:=|$))"
+				},
 				{
 					"begin": "(?<![a-zA-Z0-9_$])module(?![a-zA-Z0-9_$])",
 					"beginCaptures": {
@@ -588,6 +596,30 @@
 				}
 			]
 		},
+		"widths": {
+			"begin": "(?<![a-zA-Z0-9_$])(logic|bit|clock(?:_posedge|_negedge)?|reset(?:_(?:async|sync)_(?:high|low))?)[ \t]*<(?![<=:])",
+			"beginCaptures": {
+				"1": {
+					"name": "storage.type.veryl"
+				}
+			},
+			"end": ">|(?=[;{}])",
+			"patterns": [
+				{
+					"include": "#keywords"
+				},
+				{
+					"include": "#storages"
+				},
+				{
+					"name": "constant.other.veryl",
+					"match": "(?<![a-zA-Z0-9_$])(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*(?![a-zA-Z0-9_$]|[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*(?:::|\\())"
+				},
+				{
+					"include": "$self"
+				}
+			]
+		},
 		"generics": {
 			"begin": "(::)(<)",
 			"beginCaptures": {
@@ -608,6 +640,10 @@
 				{
 					"name": "keyword.other.veryl",
 					"match": "(?<![a-zA-Z0-9_$])inst(?![a-zA-Z0-9_$])"
+				},
+				{
+					"name": "constant.other.veryl",
+					"match": "(?:r#)?[a-zA-Z_][a-zA-Z0-9_$]*(?=[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*:[ \t]*(?:/\\*[^\\n]*?\\*/[ \t]*)*(?:[piu](?:8|16|32|64)|f32|f64|bbool|lbool|string)\\b)"
 				},
 				{
 					"include": "$self"

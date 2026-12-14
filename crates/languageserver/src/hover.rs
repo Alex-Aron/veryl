@@ -576,7 +576,7 @@ fn collect_symbol_details(symbol: &Symbol, eval: Option<&EvaluatedDecl>) -> Vec<
         VerylSymbolKind::Parameter(p) => {
             if let Some(ir_t) = ir_type {
                 if let Some(width) = format_width_detail(ir_t) {
-                    details.push(format!("Width: {width}"));
+                    details.push(width_markdown(&width));
                 }
                 if !matches!(p.r#type.kind, TypeKind::Type) && p.r#type.kind.is_UserDefined() {
                     details.push(format!("Type: `{ir_t}`"));
@@ -596,7 +596,7 @@ fn collect_symbol_details(symbol: &Symbol, eval: Option<&EvaluatedDecl>) -> Vec<
         }
         VerylSymbolKind::Enum(e) => {
             if e.width > 0 {
-                details.push(format!("Width: {}", format_bits_label(e.width)));
+                details.push(width_markdown(&format_bits_label(e.width)));
             }
             match e.encoding {
                 EnumEncodingItem::Sequential => {}
@@ -606,14 +606,8 @@ fn collect_symbol_details(symbol: &Symbol, eval: Option<&EvaluatedDecl>) -> Vec<
         }
         VerylSymbolKind::Variable(v) => {
             if let Some(ir_t) = ir_type {
-                if !matches!(v.r#type.kind, TypeKind::Inferred)
-                    && let Some(resolved) = format_width_detail(ir_t)
-                {
-                    details.push(format!("Width: {resolved}"));
-                } else if matches!(v.r#type.kind, TypeKind::Inferred)
-                    && let Some(resolved) = format_width_detail(ir_t)
-                {
-                    details.push(format!("Width: {resolved}"));
+                if let Some(width) = format_width_detail(ir_t) {
+                    details.push(width_markdown(&width));
                 }
                 if !matches!(v.r#type.kind, TypeKind::Inferred) && v.r#type.kind.is_UserDefined() {
                     details.push(format!("Evaluated: `{ir_t}`"));
@@ -627,7 +621,7 @@ fn collect_symbol_details(symbol: &Symbol, eval: Option<&EvaluatedDecl>) -> Vec<
             if let Some(ir_t) = ir_type
                 && let Some(width) = format_width_detail(ir_t)
             {
-                details.push(format!("Width: {width}"));
+                details.push(width_markdown(&width));
             }
             if let Some(cd) = format_clock_domain(&p.clock_domain) {
                 details.push(format!("Clock domain: `{cd}`"));
@@ -666,7 +660,7 @@ fn collect_symbol_details(symbol: &Symbol, eval: Option<&EvaluatedDecl>) -> Vec<
             if let Some(ir_t) = ir_type
                 && let Some(width) = format_width_detail(ir_t)
             {
-                details.push(format!("Width: {width}"));
+                details.push(width_markdown(&width));
             }
         }
     }
@@ -1143,6 +1137,10 @@ pub(crate) fn format_clock_domain(cd: &ClockDomain) -> Option<String> {
     }
 }
 
+pub(crate) fn width_markdown(detail: &str) -> String {
+    format!("Width: `{detail}`")
+}
+
 fn format_bits_label(n: usize) -> String {
     if n == 1 {
         "1 bit".to_string()
@@ -1372,8 +1370,8 @@ module Top (a: input logic<8>, b: input logic<16>, y0: output logic<8>, y1: outp
             panic!("expected markdown hover");
         };
         assert!(d_val.contains("d: input logic<W>"), "{d_val}");
-        assert!(!d_val.contains("Width: 8 bits"), "{d_val}");
-        assert!(!d_val.contains("Width: 16 bits"), "{d_val}");
+        assert!(!d_val.contains("Width: `8 bits`"), "{d_val}");
+        assert!(!d_val.contains("Width: `16 bits`"), "{d_val}");
     }
 
     #[test]

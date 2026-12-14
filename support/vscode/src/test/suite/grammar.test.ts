@@ -140,6 +140,7 @@ suite('Veryl TextMate grammar', () => {
             ['WIDTH', 'constant.other.veryl'],
             ['r#const', 'constant.other.veryl'],
             ['Value', 'constant.other.veryl'],
+            ['WIDTH', 'constant.other.veryl'],
         ]);
         assert.deepEqual(scopedTokens(text, 'entity.name.type'), [
             ['Top', 'entity.name.type.module.veryl'],
@@ -150,6 +151,27 @@ suite('Veryl TextMate grammar', () => {
             ['Bus', 'entity.name.type.interface.veryl'],
             ['Monitor', 'entity.name.type.interface.modport.veryl'],
         ]);
+    });
+
+    test('highlights width parameters in hover signatures without semantic tokens', () => {
+        assert.deepEqual(scopedTokens('WIDTH: u32', 'constant.other'), [
+            ['WIDTH', 'constant.other.veryl'],
+        ]);
+        const text = [
+            'module Adder::<T: type, WIDTH: u32> #(param LANES: u32 = 4) (',
+            '    a: input logic<WIDTH>,',
+            '    b: input bit<Types::WIDTH + 1, LANES>,',
+            '    sum: output logic<$clog2(depth)>,',
+            ')',
+            'let data: logic<8> = WIDTH;',
+            'assign flag = left <: right; // logic<HIDDEN>',
+        ].join('\n');
+        assert.deepEqual(scopedTokens(text, 'constant.other').map(([word]) => word),
+            ['WIDTH', 'LANES', 'WIDTH', 'WIDTH', 'LANES', 'depth']);
+        assert.deepEqual(scopedTokens(text, 'variable.other.identifier').map(([word]) => word),
+            ['T', 'a', 'b', 'Types', 'sum', '$clog2', 'data', 'WIDTH', 'flag', 'left', 'right']);
+        assert.deepEqual(scopedTokens(text, 'constant.numeric').map(([word]) => word),
+            ['4', '1', '8']);
     });
 
     test('scopes instantiated components without matching generic bounds', () => {
