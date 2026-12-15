@@ -23,6 +23,57 @@ use veryl_parser::{
 };
 
 const MAX_HOVER_LIST_ITEMS: usize = 8;
+const MAX_EVALUATED_CONSTANT_BITS: usize = 64;
+
+/// Whether `ir_type` represents a single scalar integral/enum value within the display width cap.
+fn is_scalar_const_type(ir_type: &ir::Type) -> bool {
+    if !ir_type.array.is_empty() {
+        return false;
+    }
+    if !ir_type
+        .total_width()
+        .is_some_and(|width| width > 0 && width <= MAX_EVALUATED_CONSTANT_BITS)
+    {
+        return false;
+    }
+    match &ir_type.kind {
+        ir::TypeKind::Clock
+        | ir::TypeKind::ClockPosedge
+        | ir::TypeKind::ClockNegedge
+        | ir::TypeKind::Reset
+        | ir::TypeKind::ResetAsyncHigh
+        | ir::TypeKind::ResetAsyncLow
+        | ir::TypeKind::ResetSyncHigh
+        | ir::TypeKind::ResetSyncLow
+        | ir::TypeKind::Bit
+        | ir::TypeKind::Logic => ir_type.width().dims() <= 1,
+        ir::TypeKind::Enum(_) => ir_type.width().is_empty(),
+        ir::TypeKind::Struct(_)
+        | ir::TypeKind::Union(_)
+        | ir::TypeKind::F32
+        | ir::TypeKind::F64
+        | ir::TypeKind::Module(_)
+        | ir::TypeKind::Interface(_)
+        | ir::TypeKind::Modport(_, _)
+        | ir::TypeKind::Package(_)
+        | ir::TypeKind::Instance(_, _)
+        | ir::TypeKind::AbstractInterface(_)
+        | ir::TypeKind::Type
+        | ir::TypeKind::String
+        | ir::TypeKind::SystemVerilog
+        | ir::TypeKind::Void
+        | ir::TypeKind::Unknown => false,
+    }
+}
+
+/// Extract a scalar constant value when both its type and value fit the scalar display rules.
+fn extract_scalar_const_value(ir_type: &ir::Type, val: &Value) -> Option<Value> {
+    if is_scalar_const_type(ir_type) && !val.is_xz() && val.width() <= MAX_EVALUATED_CONSTANT_BITS {
+        Some(val.clone())
+    } else {
+        None
+    }
+}
 
 /// Evaluated IR metadata captured for a declaration token during `analyze_pass2`.
 #[derive(Debug, Clone)]
@@ -109,16 +160,12 @@ impl EvaluatedInfo {
             return;
         }
         let key = (instance, var.token.beg.id);
-        let scalar_value = if matches!(var.kind, VarKind::Param | VarKind::Const)
-            && var.r#type.array.is_empty()
-            && var.value.len() == 1
-            && var.r#type.kind.is_bit_sized()
-            && !var.value[0].is_xz()
-        {
-            Some(var.value[0].clone())
-        } else {
-            None
-        };
+        let scalar_value =
+            if matches!(var.kind, VarKind::Param | VarKind::Const) && var.value.len() == 1 {
+                extract_scalar_const_value(&var.r#type, &var.value[0])
+            } else {
+                None
+            };
 
         let is_let = matches!(var.kind, VarKind::Let);
         if let Some(existing) = self.declarations.get_mut(&key) {
@@ -161,12 +208,9 @@ pub(crate) fn evaluate_symbol_fallback(symbol: &Symbol) -> Option<EvaluatedDecl>
             let value = p.value.as_ref().and_then(|expr| {
                 let (comptime, _) = eval_expr(&mut ctx, ir_type.clone(), expr, false).ok()?;
                 if comptime.is_const
-                    && comptime.r#type.array.is_empty()
-                    && comptime.r#type.kind.is_bit_sized()
                     && let Ok(val) = comptime.get_value()
-                    && !val.is_xz()
                 {
-                    Some(val.clone())
+                    extract_scalar_const_value(&comptime.r#type, val)
                 } else {
                     None
                 }
@@ -1170,7 +1214,7 @@ pub(crate) fn format_width_detail(ir_type: &ir::Type) -> Option<String> {
 }
 
 pub(crate) fn format_ir_value(val: &Value) -> Option<String> {
-    if val.is_xz() {
+    if val.is_xz() || val.width() > MAX_EVALUATED_CONSTANT_BITS {
         return None;
     }
     let dec = val.format_dec();
@@ -1439,5 +1483,77 @@ module Top (a: input logic<8>, b: input logic<16>, y0: output logic<8>, y1: outp
             rendered.contains("- `step(cycles: u32)` — Advance simulation."),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn wide_and_non_scalar_packed_constants_omit_evaluated_value() {
+        let code = r#"
+module Top {
+    struct Pair {
+        a: bit<8>,
+        b: bit<8>,
+    }
+    enum Color: logic<2> {
+        Red = 0,
+        Green = 1,
+    }
+    const SCALAR64: bit<64> = 64'h1234;
+    const WIDE65: bit<65> = 65'h1_0000_0000_0000_0000;
+    const PACKED2D: bit<2, 4> = '0;
+    const STRUCT_CONST: Pair = Pair'{a: 1, b: 2};
+    const ENUM_SCALAR: Color = Color::Green;
+    const ENUM_PACKED: Color<2> = {Color::Green, Color::Red};
+}
+"#;
+        let path = std::path::PathBuf::from("wide_non_scalar_hover.veryl");
+        let metadata = Metadata::create_default("wide_non_scalar_hover").unwrap();
+        let parser = Parser::parse(code, &path).unwrap();
+        let analyzer = Analyzer::new(&metadata);
+        let mut context = Context::default();
+        let mut ir = ir::Ir::default();
+        let mut errors = analyzer.analyze_pass1("wide_non_scalar_hover", &parser.veryl);
+        errors.append(&mut Analyzer::analyze_post_pass1());
+        errors.append(&mut analyzer.analyze_pass2(&parser.veryl, &mut context, Some(&mut ir)));
+        errors.append(&mut Analyzer::analyze_post_pass2(&ir));
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let path_id = resource_table::get_path_id(path).unwrap();
+        let info = EvaluatedInfo::capture(path_id, &ir);
+        let evaluated = |id| (id == path_id).then_some(&info);
+        let rope = Rope::from_str(code);
+
+        let hover_md = |needle: &str| -> String {
+            let (line, col) = utf16_pos(code, needle, 0);
+            let hover =
+                hover_at(Some(path_id), &rope, &parser, line, col, None, evaluated).unwrap();
+            let HoverContents::Markup(MarkupContent { value, .. }) = hover.contents else {
+                panic!("expected markdown hover for {needle}");
+            };
+            value
+        };
+
+        let s64 = hover_md("SCALAR64");
+        assert!(s64.contains("Width: `64 bits`"), "{s64}");
+        assert!(s64.contains("Value: `4660 (0x1234)`"), "{s64}");
+
+        let w65 = hover_md("WIDE65");
+        assert!(w65.contains("Width: `65 bits`"), "{w65}");
+        assert!(!w65.contains("Value:"), "{w65}");
+
+        let p2d = hover_md("PACKED2D");
+        assert!(p2d.contains("Width: `8 bits`"), "{p2d}");
+        assert!(!p2d.contains("Value:"), "{p2d}");
+
+        let st = hover_md("STRUCT_CONST");
+        assert!(st.contains("Width: `16 bits`"), "{st}");
+        assert!(!st.contains("Value:"), "{st}");
+
+        let es = hover_md("ENUM_SCALAR");
+        assert!(es.contains("Width: `2 bits`"), "{es}");
+        assert!(es.contains("Value: `1`"), "{es}");
+
+        let ep = hover_md("ENUM_PACKED");
+        assert!(ep.contains("Width: `4 bits`"), "{ep}");
+        assert!(!ep.contains("Value:"), "{ep}");
     }
 }

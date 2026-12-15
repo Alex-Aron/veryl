@@ -563,9 +563,7 @@ impl From<&Factor> for TokenRange {
             Factor::Number(x) => x.number.as_ref().into(),
             Factor::BooleanLiteral(x) => x.boolean_literal.as_ref().into(),
             Factor::ResetValueLiteral(x) => x.reset_value_literal.as_ref().into(),
-            Factor::IdentifierFactor(x) => {
-                x.identifier_factor.expression_identifier.as_ref().into()
-            }
+            Factor::IdentifierFactor(x) => x.identifier_factor.as_ref().into(),
             Factor::LParenExpressionRParen(x) => {
                 let beg = x.l_paren.l_paren_token.token;
                 let end = x.r_paren.r_paren_token.token;
@@ -1641,5 +1639,33 @@ mod position_regressions {
         assert!(range.include(path, 3, 1));
         assert!(range.include(path, 3, 2));
         assert!(!range.include(path, 3, 3));
+    }
+
+    #[test]
+    fn factor_identifier_range_includes_call_and_struct_constructor_suffix() {
+        use crate::veryl_walker::VerylWalker;
+
+        struct ExprRanges(Vec<TokenRange>);
+        impl VerylWalker for ExprRanges {
+            fn const_declaration(&mut self, arg: &ConstDeclaration) {
+                self.0.push(TokenRange::from(arg.expression.as_ref()));
+            }
+        }
+
+        let code = concat!(
+            "module Top {\n",
+            "    const OUT_WIDTH: u32 = WIDTH + $clog2(COUNT);\n",
+            "    const PAIR: Pair = Pair'{a: 1};\n",
+            "}\n",
+        );
+        let parsed = crate::Parser::parse(code, &"").unwrap();
+        let mut collector = ExprRanges(Vec::new());
+        collector.veryl(&parsed.veryl);
+        let slices: Vec<&str> = collector
+            .0
+            .iter()
+            .map(|r| &code[r.beg.pos as usize..(r.end.pos + r.end.length) as usize])
+            .collect();
+        assert_eq!(slices, vec!["WIDTH + $clog2(COUNT)", "Pair'{a: 1}"]);
     }
 }
