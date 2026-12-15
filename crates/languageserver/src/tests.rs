@@ -2571,3 +2571,173 @@ async fn inlay_hints_call_hierarchy_code_lens_ifdef_and_tolerant_parse() {
     .unwrap();
     assert!(broken_syms.iter().any(|s| s.name == "HealthyB"));
 }
+
+#[tokio::test]
+#[ntest::timeout(20000)]
+async fn inlay_hints_skip_wide_non_scalar_and_loop_constants() {
+    let (_project, uri) = editor_project();
+    let source = concat!(
+        "module Top {\n",
+        "    struct Pair {\n",
+        "        a: bit<8>,\n",
+        "        b: bit<8>,\n",
+        "    }\n",
+        "    const SCALAR64: bit<64> = 64'h2a;\n",
+        "    const WIDE65: bit<65> = 65'h2b;\n",
+        "    const PACKED2D: bit<2, 4> = '0;\n",
+        "    const PACKED_STRUCT: Pair = Pair'{a: 1, b: 2};\n",
+        "    for i in 0..3 :gen_loop {\n",
+        "        const INVARIANT_IN_GEN: bbool = false;\n",
+        "        const UNANNOTATED_IN_GEN = 32'h3;\n",
+        "    }\n",
+        "    always_comb {\n",
+        "        for j in 0..2 {\n",
+        "            const IN_PROC_LOOP: u32 = 9;\n",
+        "        }\n",
+        "    }\n",
+        "    const AFTER_LOOP: u32 = 10 + 5;\n",
+        "}\n",
+    );
+    let mut server = full_cap_test_server().await;
+    server
+        .send_request(build_did_open_at(uri.clone(), source))
+        .await;
+
+    loop {
+        let msg = server.recv_notification().await;
+        if msg.method() == "workspace/semanticTokens/refresh" {
+            break;
+        }
+    }
+
+    let hints = lsp_request(
+        &mut server,
+        100,
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": {"uri": uri},
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 25, "character": 0}}
+        }),
+    )
+    .await;
+    let hints: Vec<InlayHint> = serde_json::from_value(hints).unwrap();
+    let line_of = |needle: &str| find_utf16_position(source, needle, 0).line;
+
+    let value_hints_on_line = |line: u32| -> Vec<String> {
+        hints
+            .iter()
+            .filter(|h| {
+                h.position.line == line && h.data.as_ref().is_some_and(|d| d["kind"] == "value")
+            })
+            .filter_map(|h| match &h.label {
+                InlayHintLabel::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        value_hints_on_line(line_of("SCALAR64")),
+        vec!["= 42 (0x2a)".to_string()]
+    );
+    assert!(
+        value_hints_on_line(line_of("WIDE65")).is_empty(),
+        "{hints:?}"
+    );
+    assert!(
+        value_hints_on_line(line_of("PACKED2D")).is_empty(),
+        "{hints:?}"
+    );
+    assert!(
+        value_hints_on_line(line_of("PACKED_STRUCT")).is_empty(),
+        "{hints:?}"
+    );
+    assert!(
+        value_hints_on_line(line_of("INVARIANT_IN_GEN")).is_empty(),
+        "{hints:?}"
+    );
+    assert!(
+        value_hints_on_line(line_of("UNANNOTATED_IN_GEN")).is_empty(),
+        "{hints:?}"
+    );
+    assert!(
+        value_hints_on_line(line_of("IN_PROC_LOOP")).is_empty(),
+        "{hints:?}"
+    );
+    assert_eq!(
+        value_hints_on_line(line_of("AFTER_LOOP")),
+        vec!["= 15 (0xf)".to_string()]
+    );
+
+    // Unannotated const inside a loop keeps its inferred type hint, without a value tooltip.
+    let gen_type_hint = hints
+        .iter()
+        .find(|h| {
+            h.position.line == line_of("UNANNOTATED_IN_GEN")
+                && h.data.as_ref().is_some_and(|d| d["kind"] == "type")
+        })
+        .expect("expected inferred type hint inside generate loop");
+    let resolved: InlayHint = serde_json::from_value(
+        lsp_request(
+            &mut server,
+            101,
+            "inlayHint/resolve",
+            serde_json::to_value(gen_type_hint).unwrap(),
+        )
+        .await,
+    )
+    .unwrap();
+    let Some(InlayHintTooltip::MarkupContent(tooltip)) = resolved.tooltip else {
+        panic!("expected Markdown tooltip for type hint");
+    };
+    assert!(!tooltip.value.contains("Value:"), "{}", tooltip.value);
+}
+
+#[tokio::test]
+#[ntest::timeout(20000)]
+async fn inlay_hints_place_value_after_function_call_expression() {
+    let (_project, uri) = editor_project();
+    let source = concat!(
+        "module Top #(\n",
+        "    param WIDTH: u32 = 16,\n",
+        "    param COUNT: u32 = 4,\n",
+        ") {\n",
+        "    const OUT_WIDTH: u32 = WIDTH + $clog2(COUNT);\n",
+        "}\n",
+    );
+    let mut server = full_cap_test_server().await;
+    server
+        .send_request(build_did_open_at(uri.clone(), source))
+        .await;
+
+    loop {
+        let msg = server.recv_notification().await;
+        if msg.method() == "workspace/semanticTokens/refresh" {
+            break;
+        }
+    }
+
+    let hints = lsp_request(
+        &mut server,
+        102,
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": {"uri": uri},
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 6, "character": 0}}
+        }),
+    )
+    .await;
+    let hints: Vec<InlayHint> = serde_json::from_value(hints).unwrap();
+    let line = find_utf16_position(source, "OUT_WIDTH", 0).line;
+    let hint = hints
+        .iter()
+        .find(|h| h.position.line == line && h.data.as_ref().is_some_and(|d| d["kind"] == "value"))
+        .expect("expected evaluated value hint on OUT_WIDTH");
+    let semi_pos = find_utf16_position(source, "(COUNT);", 0);
+    let expected_pos = Position::new(semi_pos.line, semi_pos.character + "(COUNT)".len() as u32);
+    assert_eq!(hint.position, expected_pos, "{hint:?}");
+    let InlayHintLabel::String(label) = &hint.label else {
+        panic!("expected string inlay hint label, got {:?}", hint.label);
+    };
+    assert_eq!(label, "= 18 (0x12)");
+}

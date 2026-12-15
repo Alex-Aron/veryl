@@ -177,6 +177,7 @@ struct InlayHintCollector<'a> {
     evaluated: &'a EvaluatedInfo,
     insights: &'a IrInsights,
     point: HandlerPoint,
+    loop_depth: usize,
     hints: Vec<InlayHint>,
     seen_positions: HashSet<(u32, u32, u8)>,
 }
@@ -208,7 +209,11 @@ impl InlayHintCollector<'_> {
         let id_range = byte_range(self.rope, id_tok.pos as usize, id_tok.length as usize);
         let label = format!(": {ty_str}");
         let detail = format_width_detail(ir_type);
-        let value = eval.value.as_ref().and_then(format_ir_value);
+        let value = if self.loop_depth == 0 {
+            eval.value.as_ref().and_then(format_ir_value)
+        } else {
+            None
+        };
         self.push_hint(
             InlayHint {
                 position: id_range.end,
@@ -233,6 +238,9 @@ impl InlayHintCollector<'_> {
     }
 
     fn emit_evaluated_value_hint(&mut self, id_tok: Token, expr_range: TokenRange) {
+        if self.loop_depth > 0 {
+            return;
+        }
         let Some(eval) = resolve_eval_for_token(&id_tok, self.evaluated) else {
             return;
         };
@@ -373,6 +381,25 @@ impl Handler for InlayHintCollector<'_> {
 }
 
 impl VerylGrammarTrait for InlayHintCollector<'_> {
+    fn for_statement(&mut self, _arg: &ForStatement) -> Result<(), ParolError> {
+        match self.point {
+            HandlerPoint::Before => self.loop_depth += 1,
+            HandlerPoint::After => self.loop_depth = self.loop_depth.saturating_sub(1),
+        }
+        Ok(())
+    }
+
+    fn generate_for_declaration(
+        &mut self,
+        _arg: &GenerateForDeclaration,
+    ) -> Result<(), ParolError> {
+        match self.point {
+            HandlerPoint::Before => self.loop_depth += 1,
+            HandlerPoint::After => self.loop_depth = self.loop_depth.saturating_sub(1),
+        }
+        Ok(())
+    }
+
     fn let_declaration(&mut self, arg: &LetDeclaration) -> Result<(), ParolError> {
         if let HandlerPoint::Before = self.point {
             let id_tok = arg.identifier.identifier_token.token;
@@ -523,6 +550,7 @@ pub(crate) fn inlay_hints(
         evaluated,
         insights,
         point: HandlerPoint::Before,
+        loop_depth: 0,
         hints: Vec::new(),
         seen_positions: HashSet::new(),
     };
