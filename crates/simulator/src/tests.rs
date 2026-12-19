@@ -218,8 +218,6 @@ fn analyze_multi_file_prj(
 ) -> Result<Ir, SimulatorError> {
     symbol_table::clear();
 
-    let metadata = Metadata::create_default("prj").unwrap();
-
     // Parse all files and run pass1 for each
     let mut parsers = vec![];
     let mut analyzers = vec![];
@@ -232,6 +230,7 @@ fn analyze_multi_file_prj(
         } else {
             prjs[prjs.len() - 1]
         };
+        let metadata = Metadata::create_default(prj).unwrap();
         let parser = Parser::parse(code, &path).unwrap();
         let analyzer = Analyzer::new(&metadata);
         all_errors.append(&mut analyzer.analyze_pass1(prj, &parser.veryl));
@@ -311,9 +310,9 @@ fn find_var_at_offset(
     }
     for child in module.children() {
         let child_prefix = if prefix.is_empty() {
-            format!("{}", child.name)
+            child.qualified_name()
         } else {
-            format!("{}.{}", prefix, child.name)
+            format!("{}.{}", prefix, child.qualified_name())
         };
         if let Some(name) =
             find_var_at_offset(&child, buf_base, buf_len, target_offset, &child_prefix)
@@ -615,7 +614,9 @@ mod event_threads;
 mod guarded_cover;
 mod hier;
 mod hier_ref;
+mod interface_body;
 mod simulation;
+mod test_module_storage;
 mod testbench;
 
 mod selection_regressions;

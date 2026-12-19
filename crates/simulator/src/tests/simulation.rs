@@ -5407,6 +5407,138 @@ fn dump_vcd_generic_function() {
     }
 }
 
+/// Runs one step of `code` with `a` driven and returns the VCD it dumped
+/// together with the values of `outputs`.
+fn run_dump_vcd(code: &str, config: &Config, a: u64, outputs: &[&str]) -> (String, Vec<Value>) {
+    use crate::wave_dumper::{SharedVec, WaveDumper};
+
+    let ir = analyze(code, config);
+    let dump_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dumper = WaveDumper::new_vcd(Box::new(SharedVec(dump_buf.clone())));
+    let mut sim = Simulator::new(ir, Some(dumper));
+
+    sim.set("a", Value::new(a, 8, false));
+    sim.step(&Event::clock(VarId::SYNTHETIC));
+    sim.time += 1;
+    let values = outputs.iter().map(|x| sim.get(x).unwrap()).collect();
+
+    drop(sim);
+    let dump = String::from_utf8(
+        std::sync::Arc::try_unwrap(dump_buf)
+            .unwrap()
+            .into_inner()
+            .unwrap(),
+    )
+    .unwrap();
+    (dump, values)
+}
+
+#[test]
+fn dump_vcd_nodump_variable() {
+    let code = r#"
+    module Top (
+        a: input  logic<8>,
+        b: output logic<8>,
+    ) {
+        #[nodump]
+        var hidden_var: logic<8>;
+        #[nodump]
+        let hidden_let: logic<8> = a + 1;
+        var shown: logic<8>;
+
+        assign hidden_var = a + 2;
+        assign shown      = hidden_var ^ hidden_let;
+        assign b          = shown;
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let (dump, values) = run_dump_vcd(code, &config, 5, &["b"]);
+        assert!(!dump.contains("hidden"), "{dump}");
+        assert!(dump.contains(" shown $end"), "{dump}");
+        assert!(dump.contains(" b $end"), "{dump}");
+        // Only the waveform changes: the design computes as before.
+        assert_eq!(values[0], Value::new((5 + 2) ^ (5 + 1), 8, false));
+    }
+}
+
+#[test]
+fn dump_vcd_nodump_instance() {
+    let code = r#"
+    module Mem (
+        i: input  logic<8>,
+        o: output logic<8>,
+    ) {
+        var store: logic<8>;
+        assign store = i + 1;
+        assign o     = store;
+    }
+
+    module Top (
+        a: input  logic<8>,
+        b: output logic<8>,
+        c: output logic<8>,
+    ) {
+        #[nodump]
+        inst u_hidden: Mem (
+            i: a,
+            o: b,
+        );
+        inst u_shown: Mem (
+            i: a,
+            o: c,
+        );
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let (dump, values) = run_dump_vcd(code, &config, 7, &["b", "c"]);
+        assert!(!dump.contains("u_hidden"), "{dump}");
+        assert!(dump.contains("$scope module u_shown $end"), "{dump}");
+        assert_eq!(dump.matches(" store $end").count(), 1, "{dump}");
+        assert_eq!(values[0], Value::new(8, 8, false));
+        assert_eq!(values[1], Value::new(8, 8, false));
+    }
+}
+
+#[test]
+fn dump_vcd_nodump_interface_instance() {
+    let code = r#"
+    interface Bus {
+        var data: logic<8>;
+    }
+
+    module Top (
+        a: input  logic<8>,
+        b: output logic<8>,
+        c: output logic<8>,
+    ) {
+        #[nodump]
+        inst hidden_bus: Bus;
+        inst shown_bus: Bus;
+
+        assign hidden_bus.data = a;
+        assign shown_bus.data  = a + 1;
+        assign b               = hidden_bus.data;
+        assign c               = shown_bus.data;
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let (dump, values) = run_dump_vcd(code, &config, 3, &["b", "c"]);
+        assert!(!dump.contains("hidden_bus"), "{dump}");
+        assert!(dump.contains("shown_bus"), "{dump}");
+        assert_eq!(values[0], Value::new(3, 8, false));
+        assert_eq!(values[1], Value::new(4, 8, false));
+    }
+}
+
 #[track_caller]
 fn unary_test(op: &str, x: &str, dst_width: usize, dst: &str, only_4state: bool) {
     let x_signed = if x.contains('s') { "signed" } else { "" };
@@ -40621,6 +40753,230 @@ fn imported_alias_package_with_gen_const_argument() {
     }
 }
 
+// https://github.com/veryl-lang/veryl/issues/3885
+#[test]
+fn generic_function_forwards_type_of_another_project() {
+    let lib = r#"
+    pub function inner::<N: p32, T: type> (
+        sel : input logic<N>,
+        data: input T    <N>,
+    ) -> T {
+        var result: T;
+        result = 0 as T;
+        for i in 0..N {
+            if sel[i] {
+                result = data[i];
+            }
+        }
+        return result;
+    }
+
+    pub function outer::<N: p32, T: type> (
+        sel : input logic<N>,
+        data: input T    <N>,
+    ) -> T {
+        return inner::<N, T>(sel, data);
+    }
+    "#;
+    let top = r#"
+    package repro_pkg {
+        type data_t = logic<8>;
+    }
+
+    module Top (
+        sel : input  logic<4>            ,
+        data: input  repro_pkg::data_t<4>,
+        o   : output repro_pkg::data_t   ,
+        p   : output repro_pkg::data_t   ,
+    ) {
+        import repro_pkg::data_t;
+        assign o = lib::outer::<4, repro_pkg::data_t>(sel, data);
+        assign p = lib::outer::<4, data_t>(sel, data);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze_multi_file_prj(&[lib, top], &config, "Top", &["lib", "prj"]).unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("sel", Value::new(0b0100, 4, false));
+        sim.set("data", Value::new(0x44332211, 32, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for name in ["o", "p"] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(0x33, 8, false),
+                "{name} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn generic_function_forwards_member_of_generic_package() {
+    let code = r#"
+    function inner_value::<W: u32> (x: input logic<32>) -> logic<32> {
+        var t: logic<W>;
+        t = x as W;
+        return t + W;
+    }
+    function outer_value::<W: u32> (x: input logic<32>) -> logic<32> {
+        return inner_value::<W>(x);
+    }
+    function inner_type::<T: type> (x: input logic<32>) -> logic<32> {
+        var t: T;
+        t = x as T;
+        return t + $bits(T);
+    }
+    function outer_type::<T: type> (x: input logic<32>) -> logic<32> {
+        return inner_type::<T>(x);
+    }
+
+    package Pkg::<N: u32> {
+        const W: u32  = N;
+        type  T       = logic<N>;
+        function by_value (x: input logic<32>) -> logic<32> {
+            return outer_value::<W>(x);
+        }
+        function by_type (x: input logic<32>) -> logic<32> {
+            return outer_type::<T>(x);
+        }
+    }
+
+    module Top (
+        i : input  logic<32>,
+        v4: output logic<32>,
+        v8: output logic<32>,
+        t4: output logic<32>,
+        t8: output logic<32>,
+    ) {
+        assign v4 = Pkg::<4>::by_value(i);
+        assign v8 = Pkg::<8>::by_value(i);
+        assign t4 = Pkg::<4>::by_type(i);
+        assign t8 = Pkg::<8>::by_type(i);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("i", Value::new(0xffff, 32, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for (name, expected) in [("v4", 19), ("v8", 263), ("t4", 19), ("t8", 263)] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(expected, 32, false),
+                "{name} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn generic_function_arguments_of_same_named_packages() {
+    let lib = r#"
+    pub package cfg_pkg {
+        const W: u32 = 8;
+        type data_t = logic<8>;
+    }
+    pub function inner::<W: u32, T: type> (x: input logic<32>) -> logic<32> {
+        var t: T;
+        t = x as T;
+        return t + W;
+    }
+    pub function plain (x: input logic<32>) -> logic<32> {
+        return inner::<cfg_pkg::W, cfg_pkg::data_t>(x);
+    }
+    "#;
+    let top = r#"
+    package cfg_pkg {
+        const W: u32 = 4;
+        type data_t = logic<4>;
+    }
+    module Top (
+        x: input  logic<32>,
+        a: output logic<32>,
+        b: output logic<32>,
+    ) {
+        assign a = lib::inner::<cfg_pkg::W, cfg_pkg::data_t>(x);
+        assign b = lib::plain(x);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze_multi_file_prj(&[lib, top], &config, "Top", &["lib", "prj"]).unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0xffff, 32, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for (name, expected) in [("a", 19), ("b", 263)] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(expected, 32, false),
+                "{name} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn generic_function_relayed_in_another_project() {
+    let lib = r#"
+    pub package cfg_pkg {
+        const W: u32 = 8;
+        type data_t = logic<8>;
+    }
+    pub function inner::<W: u32, T: type = cfg_pkg::data_t> (x: input logic<32>) -> logic<32> {
+        var t: T;
+        t = x as T;
+        return t + W;
+    }
+    pub function relay::<W: u32 = cfg_pkg::W> (x: input logic<32>) -> logic<32> {
+        return inner::<W>(x);
+    }
+    pub package FuncPkg {
+        function func (x: input logic<32>) -> logic<32> {
+            return relay::<cfg_pkg::W>(x);
+        }
+    }
+    pub module Sub (
+        x: input  logic<32>,
+        y: output logic<32>,
+    ) {
+        assign y = relay::<cfg_pkg::W>(x);
+    }
+    "#;
+    let top = r#"
+    package cfg_pkg {
+        const W: u32 = 4;
+    }
+    module Top (
+        x: input  logic<32>,
+        a: output logic<32>,
+        b: output logic<32>,
+        c: output logic<32>,
+        d: output logic<32>,
+    ) {
+        assign a = lib::FuncPkg::func(x);
+        inst u: lib::Sub (x, y: b);
+        assign c = lib::relay::<>(x);
+        assign d = lib::relay::<cfg_pkg::W>(x);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze_multi_file_prj(&[lib, top], &config, "Top", &["lib", "prj"]).unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0xffff, 32, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for (name, expected) in [("a", 263), ("b", 263), ("c", 263), ("d", 259)] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(expected, 32, false),
+                "{name} {config:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn isunknown() {
     let code = r#"
@@ -40936,5 +41292,51 @@ fn package_type_widths_ignore_same_named_locals() {
                 "{port}"
             );
         }
+    }
+}
+
+#[test]
+fn wide_select_of_defaulted_port() {
+    // The default `0` of an unconnected 256-bit input is a 32-bit expression.
+    // Kept at that width, a select of more than 64 bits of the port yields a
+    // malformed narrow value, and a conditional over it hit an unreachable.
+    use num_bigint::BigUint;
+    let code = r#"
+    module Child (
+        i_sel : input  logic         ,
+        i_wide: input  logic<256> = 0,
+        i_q   : input  logic<128>    ,
+        o_d   : output logic<128>    ,
+    ) {
+        assign o_d = if i_sel ? i_wide[255:128] : i_q;
+    }
+
+    module Top (
+        i_sel: input  logic     ,
+        i_q  : input  logic<128>,
+        o_d  : output logic<128>,
+    ) {
+        inst u: Child (
+            i_sel,
+            i_q  ,
+            o_d  ,
+        );
+    }
+    "#;
+    let q = (BigUint::from(1u32) << 100u32) + 5u32;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("i_q", Value::new_biguint(q.clone(), 128, false));
+        sim.set("i_sel", Value::new(0, 1, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(*sim.get("o_d").unwrap().payload(), q, "{config:?}");
+        sim.set("i_sel", Value::new(1, 1, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            *sim.get("o_d").unwrap().payload(),
+            BigUint::from(0u32),
+            "{config:?}"
+        );
     }
 }
